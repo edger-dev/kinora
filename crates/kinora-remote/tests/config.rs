@@ -59,6 +59,26 @@ fn an_s3_url_names_the_bucket_and_prefix_with_options_for_the_rest() {
 }
 
 #[test]
+fn dedicated_proxy_environment_child() {
+    let s3 = Mirror::from_url("s3://bucket/prefix");
+    let memory = Mirror::from_url("memory://");
+
+    assert!(s3.is_err(), "the invalid S3 proxy was ignored");
+    assert!(memory.is_ok(), "a non-S3 mirror read the proxy");
+}
+
+// implements: fee2c8a8b26e2db76c07be77382901806ce1cc02c88b41d354c316ecc3cb23ef@fee2c8a8b26e2db76c07be77382901806ce1cc02c88b41d354c316ecc3cb23ef
+#[test]
+fn a_dedicated_proxy_configures_only_s3_mirrors() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["dedicated_proxy_environment_child", "--exact"])
+        .env("KINORA_MIRROR_PROXY", "://not-a-url")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
 fn an_unknown_scheme_is_refused() {
     assert!(matches!(
         Mirror::from_url_with("ftp://host/x", Vec::<(&str, &str)>::new()),
