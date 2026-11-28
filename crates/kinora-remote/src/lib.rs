@@ -166,14 +166,15 @@ impl Mirror {
         Ok(report)
     }
 
-    /// A mirror named by URL, configured from the environment (`AWS_*` for
-    /// `s3://`).
+    /// A mirror named by URL, configured from the environment (`AWS_*` and an
+    /// optional `KINORA_MIRROR_PROXY` for `s3://`).
+    // implements: fee2c8a8b26e2db76c07be77382901806ce1cc02c88b41d354c316ecc3cb23ef@fee2c8a8b26e2db76c07be77382901806ce1cc02c88b41d354c316ecc3cb23ef
     pub fn from_url(url: &str) -> Result<Self, RemoteError> {
-        Self::build(
-            url,
-            AmazonS3Builder::from_env(),
-            Vec::<(String, String)>::new(),
-        )
+        let proxy = std::env::var("KINORA_MIRROR_PROXY")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .map(|url| ("proxy_url", url));
+        Self::build(url, AmazonS3Builder::from_env(), proxy)
     }
 
     /// A mirror named by URL, with explicit options (for `s3://`, the

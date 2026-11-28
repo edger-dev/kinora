@@ -59,6 +59,7 @@ fn an_s3_url_names_the_bucket_and_prefix_with_options_for_the_rest() {
 }
 
 #[test]
+#[ignore = "run by a_dedicated_proxy_configures_only_s3_mirrors with its environment"]
 fn dedicated_proxy_environment_child() {
     let s3 = Mirror::from_url("s3://bucket/prefix");
     let memory = Mirror::from_url("memory://");
@@ -71,7 +72,7 @@ fn dedicated_proxy_environment_child() {
 #[test]
 fn a_dedicated_proxy_configures_only_s3_mirrors() {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["dedicated_proxy_environment_child", "--exact"])
+        .args(["dedicated_proxy_environment_child", "--exact", "--ignored"])
         .env("KINORA_MIRROR_PROXY", "://not-a-url")
         .status()
         .unwrap();
