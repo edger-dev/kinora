@@ -807,6 +807,20 @@ fn supersedes_foreign_subject_cycle_and_dropped_in_newer_version() {
             .any(|d| matches!(d, Diagnostic::SupersedesCycle { subject, .. } if subject == &subj_c.id)),
         "supersedes cycle must emit diagnostic"
     );
+
+    // Repeated queries must NOT grow diagnostics().
+    let _ = idx2.latest_per_subject("kudo::subject", &[subj_a.id.as_str(), subj_c.id.as_str()], Some(&pred));
+    let count_before = idx2.diagnostics().len();
+    assert_eq!(count_before, 2, "one ForeignSupersedes + one SupersedesCycle");
+    for _ in 0..5 {
+        let _ = idx2.latest_one("kudo::subject", &subj_c.id, Some(&pred));
+        let _ = idx2.latest_per_subject("kudo::subject", &[subj_a.id.as_str(), subj_c.id.as_str()], Some(&pred));
+    }
+    assert_eq!(
+        idx2.diagnostics().len(),
+        count_before,
+        "repeated latest_per_subject/latest_one calls must not duplicate diagnostics"
+    );
 }
 
 #[test]
