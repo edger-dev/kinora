@@ -67,6 +67,15 @@ pub enum Command {
         #[facet(args::named, args::short = 'm', default)]
         metadata: Vec<String>,
 
+        /// Remove a metadata key carried forward from `--parents`; repeatable.
+        #[facet(args::named, default)]
+        unset: Vec<String>,
+
+        /// Idempotent store: compare content hash, kind, and metadata against
+        /// the identity's sole current head and write only when they differ.
+        #[facet(args::named, default)]
+        if_changed: bool,
+
         /// Root to assign this kino to, as an atomic store+assign pair.
         /// Omit to write only the store event — commit will route the
         /// kino to the `inbox` root implicitly (phase 3.5).

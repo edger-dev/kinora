@@ -140,6 +140,8 @@ fn run() -> ExitCode {
             draft,
             author,
             metadata,
+            unset,
+            if_changed,
             root,
         } => {
             let args = StoreRunArgs {
@@ -152,6 +154,8 @@ fn run() -> ExitCode {
                 draft,
                 author,
                 metadata,
+                unset,
+                if_changed,
                 root,
             };
             match run_store(&cwd, args) {

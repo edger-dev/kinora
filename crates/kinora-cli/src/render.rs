@@ -313,7 +313,7 @@ fn build_owners_map(kin_root: &Path) -> Result<HashMap<String, String>, CliError
     let names: Vec<String> = kinora::roots::root_names(kin_root)
         .map_err(|e| CliError::Io(std::io::Error::other(e.to_string())))?
         .into_iter()
-        .filter(|name| name != "commits")
+        .filter(|name| name != "commits" && name != kinora::schema::SCHEMAS_ROOT)
         .collect();
 
     let store = ContentStore::new(kin_root);

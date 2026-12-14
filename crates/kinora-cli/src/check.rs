@@ -135,6 +135,33 @@ pub fn check_index(index: &Index) -> CheckReport {
                 id: Some(subject),
                 root: None,
             }),
+            Diagnostic::SchemaParseError {
+                id,
+                version,
+                reason,
+            } => findings.push(CheckFinding {
+                severity: "error".into(),
+                code: "schema-parse-error".into(),
+                message: format!(
+                    "schema {}@{} failed to parse: {reason}",
+                    short(&id),
+                    short(&version)
+                ),
+                id: Some(id),
+                root: None,
+            }),
+            Diagnostic::SchemaConflict {
+                namespace: _,
+                key: _,
+                declared_types,
+                reason,
+            } => findings.push(CheckFinding {
+                severity: "error".into(),
+                code: "schema-conflict".into(),
+                message: format!("{reason} (declared: {})", declared_types.join(" vs ")),
+                id: None,
+                root: None,
+            }),
             Diagnostic::ParseFallback {
                 event_hash,
                 key,
@@ -492,5 +519,43 @@ mod tests {
         let report = run_check(tmp.path()).unwrap();
         assert!(!report.ok);
         assert!(report.findings.iter().any(|f| f.code == "contested-heads"));
+    }
+
+    #[test]
+    fn check_reports_schema_conflict_as_error() {
+        let tmp = repo();
+        let kin_root = kinora_root(tmp.path());
+        store_kino(
+            &kin_root,
+            StoreKinoParams {
+                kind: "schema".into(),
+                content: b"namespace dup\nkeys {\n  x int\n}\n".to_vec(),
+                author: "yj".into(),
+                provenance: "test".into(),
+                ts: "2026-04-18T10:00:00Z".into(),
+                metadata: BTreeMap::from([("name".into(), "dup-a".into())]),
+                id: None,
+                parents: vec![],
+            },
+        )
+        .unwrap();
+        store_kino(
+            &kin_root,
+            StoreKinoParams {
+                kind: "schema".into(),
+                content: b"namespace dup\nkeys {\n  x bool\n}\n".to_vec(),
+                author: "yj".into(),
+                provenance: "test".into(),
+                ts: "2026-04-18T10:01:00Z".into(),
+                metadata: BTreeMap::from([("name".into(), "dup-b".into())]),
+                id: None,
+                parents: vec![],
+            },
+        )
+        .unwrap();
+
+        let report = run_check(tmp.path()).unwrap();
+        assert!(!report.ok);
+        assert!(report.findings.iter().any(|f| f.code == "schema-conflict"));
     }
 }

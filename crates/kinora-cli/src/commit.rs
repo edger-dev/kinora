@@ -251,7 +251,7 @@ mod tests {
         // Non-commits roots run in name order (auto-provisioned `inbox`
         // included), then `commits` iterates last.
         let names: Vec<_> = report.per_root.iter().map(|(n, _)| n.clone()).collect();
-        assert_eq!(names, vec!["inbox", "main", "rfcs", "commits"]);
+        assert_eq!(names, vec!["inbox", "main", "rfcs", "schemas", "commits"]);
         assert!(!report.any_error(), "expected all roots to succeed: {names:?}");
         assert!(kinora::paths::root_pointer_path(&kin, "main").is_dir());
         assert!(kinora::paths::root_pointer_path(&kin, "rfcs").is_dir());
@@ -289,10 +289,10 @@ mod tests {
         // and no staged events → no-op for each.
         let report = run_commit(tmp.path(), args()).unwrap();
         assert!(!report.any_error());
-        assert_eq!(report.per_root.len(), 2);
+        assert_eq!(report.per_root.len(), 3);
         let names: Vec<_> = report.per_root.iter().map(|(n, _)| n.clone()).collect();
         // `commits` always runs last so it can sweep up archive-assigns.
-        assert_eq!(names, vec!["inbox", "commits"]);
+        assert_eq!(names, vec!["inbox", "schemas", "commits"]);
         for (_name, result) in &report.per_root {
             let r = result.as_ref().unwrap();
             assert!(r.new_version.is_none(), "no staged events → no new version");

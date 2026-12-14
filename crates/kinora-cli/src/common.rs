@@ -28,6 +28,10 @@ pub enum CliError {
     InvalidMetadataFlag { got: String },
     #[error("--draft conflicts with `-m draft=…`; pass only one")]
     ConflictingDraftFlag,
+    #[error("--unset `{key}` conflicts with setting `{key}` via `-m`/`--name`/`--draft`; pass only one")]
+    ConflictingUnsetFlag { key: String },
+    #[error("parents disagree on metadata fields: {}; resolve each with `-m KEY=VALUE` (or `--name`) or `--unset KEY`", .fields.join(", "))]
+    MetadataCarryForwardConflict { fields: Vec<String> },
     #[error("could not resolve author: pass --author NAME or set git `user.name`")]
     AuthorUnresolved,
     #[error("could not resolve cache root: set $XDG_CACHE_HOME or $HOME, or pass --cache-dir")]

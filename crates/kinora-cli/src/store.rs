@@ -1,14 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
 use kinora::assign::{write_assign, AssignEvent};
 use kinora::author::resolve_author_from_git;
-use kinora::kino::{store_kino, StoreKinoParams, StoredKino};
+use kinora::kino::{store_if_changed, store_kino, StoreKinoParams, StoredKino};
 use kinora::kinograph::Kinograph;
-use kinora::paths::{staged_event_path, kinora_root};
+use kinora::paths::{kinora_root, staged_event_path};
 use kinora::resolve::Resolver;
+use kinora_index::{Index, IndexOptions};
 
 use crate::common::{find_repo_root, parse_metadata_flag, parse_parents, CliError};
 
@@ -24,6 +25,8 @@ pub struct StoreRunArgs {
     pub draft: bool,
     pub author: Option<String>,
     pub metadata: Vec<String>,
+    pub unset: Vec<String>,
+    pub if_changed: bool,
     pub root: Option<String>,
 }
 
@@ -44,22 +47,43 @@ pub fn run_store(cwd: &Path, args: StoreRunArgs) -> Result<StoredKino, CliError>
         raw_content
     };
 
-    let mut metadata: BTreeMap<String, String> = BTreeMap::new();
+    let mut overrides: BTreeMap<String, String> = BTreeMap::new();
     if let Some(name) = args.name {
-        metadata.insert("name".into(), name);
+        overrides.insert("name".into(), name);
     }
     for kv in &args.metadata {
         let (k, v) = parse_metadata_flag(kv)?;
         if k == "draft" && args.draft {
             return Err(CliError::ConflictingDraftFlag);
         }
-        metadata.insert(k, v);
+        overrides.insert(k, v);
     }
     if args.draft {
-        metadata.insert("draft".into(), "true".into());
+        overrides.insert("draft".into(), "true".into());
+    }
+
+    let mut unsets: BTreeSet<String> = BTreeSet::new();
+    for raw_key in &args.unset {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if overrides.contains_key(key) {
+            return Err(CliError::ConflictingUnsetFlag {
+                key: key.to_owned(),
+            });
+        }
+        unsets.insert(key.to_owned());
     }
 
     let parents = parse_parents(args.parents.as_deref());
+    let metadata = if let Some(id) = args.id.as_deref()
+        && !parents.is_empty()
+    {
+        carry_forward_metadata(&kin_root, id, &parents, &overrides, &unsets)?
+    } else {
+        overrides
+    };
 
     let author = match args.author {
         Some(a) => a,
@@ -78,7 +102,11 @@ pub fn run_store(cwd: &Path, args: StoreRunArgs) -> Result<StoredKino, CliError>
         id: args.id,
         parents,
     };
-    let stored = store_kino(&kin_root, params)?;
+    let stored = if args.if_changed {
+        store_if_changed(&kin_root, params)?
+    } else {
+        store_kino(&kin_root, params)?
+    };
 
     if let Some(root) = args.root {
         let assign = AssignEvent {
@@ -202,6 +230,72 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+/// Carry forward metadata from parent version(s) on `store --id … --parents …`
+/// (RFC-0007 Phase 3):
+///
+/// - Single parent: copy the parent's metadata map (including `name`), then
+///   apply explicit `overrides` (`-m`, `--name`, `--draft`) and remove `unsets`.
+/// - Multiple parents: carry fields that are present with identical values
+///   across all parents; any field that differs across parents or is present in
+///   only some parents must be resolved via `overrides` or `unsets`, otherwise
+///   return [`CliError::MetadataCarryForwardConflict`] listing those exact fields.
+fn carry_forward_metadata(
+    kin_root: &Path,
+    id: &str,
+    parents: &[String],
+    overrides: &BTreeMap<String, String>,
+    unsets: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>, CliError> {
+    let index = Index::load(kin_root, IndexOptions::default())?;
+    let mut parent_maps: Vec<&BTreeMap<String, String>> = Vec::with_capacity(parents.len());
+    for parent_hash in parents {
+        let matches = index.version(id, parent_hash);
+        if let Some(ev) = matches.first() {
+            parent_maps.push(&ev.metadata);
+        }
+    }
+    if parent_maps.is_empty() {
+        return Ok(overrides.clone());
+    }
+
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    if parent_maps.len() == 1 {
+        out = parent_maps[0].clone();
+    } else {
+        let mut all_keys: BTreeSet<&str> = BTreeSet::new();
+        for map in &parent_maps {
+            for k in map.keys() {
+                all_keys.insert(k.as_str());
+            }
+        }
+        let mut conflicts: Vec<String> = Vec::new();
+        for key in all_keys {
+            if overrides.contains_key(key) || unsets.contains(key) {
+                continue;
+            }
+            let first = parent_maps[0].get(key);
+            if let Some(val) = first
+                && parent_maps.iter().all(|m| m.get(key) == Some(val))
+            {
+                out.insert(key.to_owned(), val.clone());
+            } else {
+                conflicts.push(key.to_owned());
+            }
+        }
+        if !conflicts.is_empty() {
+            return Err(CliError::MetadataCarryForwardConflict { fields: conflicts });
+        }
+    }
+
+    for (k, v) in overrides {
+        out.insert(k.clone(), v.clone());
+    }
+    for k in unsets {
+        out.remove(k);
+    }
+    Ok(out)
+}
+
 fn read_content(path: Option<&str>) -> Result<Vec<u8>, CliError> {
     match path {
         Some(p) => Ok(fs::read(p)?),
@@ -251,6 +345,8 @@ mod tests {
             draft: false,
             author: Some("YJ".into()),
             metadata: vec![],
+            unset: vec![],
+            if_changed: false,
             root: None,
         }
     }
@@ -670,5 +766,118 @@ mod tests {
         let second = run_store(tmp.path(), args).unwrap();
         assert_eq!(second.event.id, first.event.id);
         assert_eq!(second.event.parents, vec![first.event.hash]);
+    }
+
+    #[test]
+    fn single_parent_carries_forward_metadata_and_supports_override_and_unset() {
+        let tmp = repo();
+        let src1 = tmp.path().join("v1.md");
+        fs::write(&src1, b"v1").unwrap();
+        let mut a1 = base_args("markdown", src1.to_str().unwrap());
+        a1.name = Some("carried-name".into());
+        a1.metadata = vec!["title=Original".into(), "tags=(a b)".into(), "draft=true".into()];
+        let v1 = run_store(tmp.path(), a1).unwrap();
+
+        let src2 = tmp.path().join("v2.md");
+        fs::write(&src2, b"v2").unwrap();
+        let mut a2 = base_args("markdown", src2.to_str().unwrap());
+        a2.name = None; // omitted — should carry forward `name` from parent!
+        a2.id = Some(v1.event.id.clone());
+        a2.parents = Some(v1.event.hash.clone());
+        a2.metadata = vec!["title=Updated".into()];
+        a2.unset = vec!["draft".into()];
+        let v2 = run_store(tmp.path(), a2).unwrap();
+
+        assert_eq!(v2.event.metadata.get("name").map(String::as_str), Some("carried-name"));
+        assert_eq!(v2.event.metadata.get("title").map(String::as_str), Some("Updated"));
+        assert_eq!(v2.event.metadata.get("tags").map(String::as_str), Some("(a b)"));
+        assert!(!v2.event.metadata.contains_key("draft"));
+    }
+
+    #[test]
+    fn multi_parent_refuses_differing_and_partial_fields_and_lists_exact_names() {
+        let tmp = repo();
+        let f_base = tmp.path().join("base.md");
+        let f_a = tmp.path().join("a.md");
+        let f_b = tmp.path().join("b.md");
+        let f_m = tmp.path().join("m.md");
+        fs::write(&f_base, b"base").unwrap();
+        fs::write(&f_a, b"branch a").unwrap();
+        fs::write(&f_b, b"branch b").unwrap();
+        fs::write(&f_m, b"merged").unwrap();
+
+        let mut abase = base_args("markdown", f_base.to_str().unwrap());
+        abase.name = Some("shared-name".into());
+        let base = run_store(tmp.path(), abase).unwrap();
+
+        let mut aa = base_args("markdown", f_a.to_str().unwrap());
+        aa.name = None;
+        aa.id = Some(base.event.id.clone());
+        aa.parents = Some(base.event.hash.clone());
+        aa.metadata = vec!["title=Left".into(), "description=OnlyLeft".into()];
+        let pa = run_store(tmp.path(), aa).unwrap();
+
+        let mut ab = base_args("markdown", f_b.to_str().unwrap());
+        ab.name = None;
+        ab.id = Some(base.event.id.clone());
+        ab.parents = Some(base.event.hash.clone());
+        ab.metadata = vec!["title=Right".into(), "tags=(only-right)".into()];
+        let pb = run_store(tmp.path(), ab).unwrap();
+
+        // Merge without resolving differing (`title`) or partial (`description`, `tags`) -> refused!
+        let mut am = base_args("markdown", f_m.to_str().unwrap());
+        am.name = None;
+        am.id = Some(base.event.id.clone());
+        am.parents = Some(format!("{},{}", pa.event.hash, pb.event.hash));
+        let err = run_store(tmp.path(), am).unwrap_err();
+        match &err {
+            CliError::MetadataCarryForwardConflict { fields } => {
+                assert_eq!(
+                    fields,
+                    &vec!["description".to_owned(), "tags".to_owned(), "title".to_owned()]
+                );
+            }
+            other => panic!("expected MetadataCarryForwardConflict, got {other:?}"),
+        }
+        let msg = err.to_string();
+        assert!(msg.contains("description, tags, title"), "msg: {msg}");
+
+        // Resolving each conflicting field with `-m` or `--unset` succeeds and carries `name`.
+        let mut am_ok = base_args("markdown", f_m.to_str().unwrap());
+        am_ok.name = None;
+        am_ok.id = Some(base.event.id.clone());
+        am_ok.parents = Some(format!("{},{}", pa.event.hash, pb.event.hash));
+        am_ok.metadata = vec!["title=Merged".into()];
+        am_ok.unset = vec!["description".into(), "tags".into()];
+        let merged = run_store(tmp.path(), am_ok).unwrap();
+        assert_eq!(merged.event.metadata.get("name").map(String::as_str), Some("shared-name"));
+        assert_eq!(merged.event.metadata.get("title").map(String::as_str), Some("Merged"));
+        assert!(!merged.event.metadata.contains_key("description"));
+        assert!(!merged.event.metadata.contains_key("tags"));
+    }
+
+    #[test]
+    fn store_if_changed_flag_is_noop_on_unchanged_birth_and_version() {
+        let tmp = repo();
+        let src = tmp.path().join("doc.md");
+        fs::write(&src, b"same body").unwrap();
+
+        let mut a1 = base_args("markdown", src.to_str().unwrap());
+        a1.if_changed = true;
+        let first = run_store(tmp.path(), a1).unwrap();
+        assert!(first.was_new_lineage);
+
+        let mut a2 = base_args("markdown", src.to_str().unwrap());
+        a2.if_changed = true;
+        let second = run_store(tmp.path(), a2).unwrap();
+        assert!(!second.was_new_lineage);
+        assert_eq!(second.event.id, first.event.id);
+        assert_eq!(
+            Ledger::new(kinora_root(tmp.path()))
+                .read_all_events()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

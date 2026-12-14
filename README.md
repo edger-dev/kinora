@@ -132,14 +132,14 @@ Run `kinora --help` or `kinora <cmd> --help` for full flags. Global flags:
 
 | Command | Purpose |
 |---------|---------|
-| `kinora store <kind> [path] --provenance <p>` | Store content as a kino (birth or new version with `--id` / `--parents`, optional `--name`, `-m KEY=VALUE`, `--root`) |
+| `kinora store <kind> [path] --provenance <p>` | Store content as a kino (birth or new version with `--id` / `--parents`, optional `--name`, `-m KEY=VALUE`, `--unset KEY`, `--if-changed`, `--root`). On `--parents`, parent metadata (including `name`) is carried forward automatically; multi-parent disagreements refuse with the conflicting field list until resolved via `-m` or `--unset`. Reserved kind `schema` auto-routes to the `schemas` root on `kinora commit`. |
 | `kinora assign <id\|name> <root>` | Assign a kino to a root |
 | `kinora resolve <id\|name> [--version <h>] [--all-heads]` | Resolve a kino by name (via `kinora-index`) or id and print its content |
-| `kinora list [root]` | List kinos (id, current version(s), kind, and name), optionally filtered to one root (works on empty roots) |
+| `kinora list [root]` | List kinos (id, current version(s), kind, and name), optionally filtered to one root (works on empty roots, including `schemas`) |
 | `kinora links <id\|name> [--source <src>] [--type <t>] [--history]` | Show outgoing edges (`content`, `kinograph`, `metadata`, `parent`) from a kino |
 | `kinora backlinks <id\|name> [--source <src>] [--type <t>] [--history]` | Show incoming edges targeting a kino (or an unresolved hash) |
-| `kinora check` | Check the store index for dangling edges, parse fallbacks, legacy CSV values, contested heads/supersedes, root disputes, and incomplete roots (non-zero exit on errors; exit 0 on clean or warnings-only) |
-| `kinora commit` | Commit staged events into declared roots under `.kinora/roots/` |
+| `kinora check` | Check the store index for dangling edges, parse fallbacks, legacy CSV values, schema parse errors/conflicts, contested heads/supersedes, root disputes, and incomplete roots (non-zero exit on errors; exit 0 on clean or warnings-only) |
+| `kinora commit` | Commit staged events into declared roots under `.kinora/roots/` (routes unassigned `schema` kinos to `schemas`, migrates legacy pointers on no-op) |
 | `kinora render` | Render committed kinos and kinographs into an mdbook |
 | `kinora reformat` | Migrate legacy kinograph blobs to styxl |
 | `kinora repack` | Commit and compact `.kinora/` into a fresh copy |
