@@ -26,6 +26,7 @@ pub const RESERVED_KINDS: &[&str] = &[
     "kinograph",
     "root",
     "commit-archive",
+    "schema",
 ];
 
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
@@ -87,6 +88,7 @@ pub fn ext_for_kind(kind: &str) -> Option<&'static str> {
         "kinograph" => Some("styxl"),
         "root" => Some("styxl"),
         "commit-archive" => Some("jsonl"),
+        "schema" => Some("styx"),
         "binary" => None,
         _ => None,
     }

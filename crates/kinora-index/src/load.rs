@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -9,12 +9,13 @@ use kinora::kinograph::Kinograph;
 use kinora::ledger::Ledger;
 use kinora::root::RootKinograph;
 use kinora::roots::{fold_heads, root_heads, root_names, RootHistory, RootsError};
+use kinora::schema::{SchemaDoc, SCHEMA_KIND};
 use kinora::store::{ContentStore, StoreError};
 
 use crate::parse::{effective_key_type, extract_kino_urls, parse_metadata_value};
 use crate::types::{
     Diagnostic, Edge, EdgeSource, EdgeTarget, EventHash, IndexError, IndexOptions, IndexedEvent,
-    KinoId, RootMetadata, TypedValue, VersionHash,
+    KeyType, KinoId, RootMetadata, TypedValue, VersionHash,
 };
 
 /// Preloaded or lazily-computed content (`kino://`) edge state.
@@ -234,7 +235,18 @@ pub fn load_store(kinora_root: &Path, options: &IndexOptions) -> Result<LoadedSt
         });
     }
 
-    // 4. Parse typed metadata + eagerly extract Parent, Metadata, and Kinograph edges.
+    // Pass 1: Read `kind == "schema"` tip kinos through the loaded root/staged
+    // event set and assemble the active key-type map (with programmatic
+    // `options.key_types` as fallback and schema kinos winning on overlap).
+    let effective_key_types = resolve_schema_key_types(
+        &store,
+        &events,
+        &options.key_types,
+        &mut diagnostics,
+        &mut missing_blobs,
+    )?;
+
+    // Pass 2: Parse typed metadata + eagerly extract Parent, Metadata, and Kinograph edges.
     let mut typed_meta: HashMap<EventHash, BTreeMap<String, TypedValue>> =
         HashMap::with_capacity(events.len());
     let mut edges: Vec<Edge> = Vec::new();
@@ -261,7 +273,7 @@ pub fn load_store(kinora_root: &Path, options: &IndexOptions) -> Result<LoadedSt
         // Typed metadata + metadata ref edges.
         let mut parsed_map: BTreeMap<String, TypedValue> = BTreeMap::new();
         for (k, raw_v) in &ev.metadata {
-            let ty = effective_key_type(k, &options.key_types);
+            let ty = effective_key_type(k, &effective_key_types);
             if let Some(tv) =
                 parse_metadata_value(&ev.event_hash, k, raw_v, ty, &mut diagnostics)
             {
@@ -464,6 +476,159 @@ fn collect_metadata_edges(
         }
         _ => {}
     }
+}
+
+/// Pass 1 of index load: parse active `kind == "schema"` tip kinos and merge
+/// with programmatic `IndexOptions::key_types` (schema kinos win on overlap;
+/// conflicts fall back to `string` with a `Diagnostic::SchemaConflict`).
+fn resolve_schema_key_types(
+    store: &ContentStore,
+    events: &[IndexedEvent],
+    fallback_key_types: &BTreeMap<String, KeyType>,
+    diagnostics: &mut Vec<Diagnostic>,
+    missing_blobs: &mut Vec<VersionHash>,
+) -> Result<BTreeMap<String, KeyType>, IndexError> {
+    type SchemaTip = (KinoId, VersionHash, BTreeMap<String, KeyType>);
+    // Deduplicate tips by `(id, version)` in case duplicate staged births exist.
+    let mut seen_tips: HashSet<(&str, &str)> = HashSet::new();
+    // `namespace -> Vec<SchemaTip>`
+    let mut by_namespace: BTreeMap<String, Vec<SchemaTip>> = BTreeMap::new();
+
+    for ev in events {
+        if !ev.is_tip || ev.kind != SCHEMA_KIND {
+            continue;
+        }
+        if !seen_tips.insert((ev.id.as_str(), ev.version.as_str())) {
+            continue;
+        }
+        let Ok(hash) = Hash::from_str(&ev.version) else {
+            continue;
+        };
+        let Some(bytes) = read_blob_opt(store, &hash)? else {
+            diagnostics.push(Diagnostic::MissingBlob {
+                hash: ev.version.clone(),
+                context: format!("schema kino {}@{}", ev.id, ev.version),
+            });
+            missing_blobs.push(ev.version.clone());
+            continue;
+        };
+        let doc = match SchemaDoc::parse(&bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                diagnostics.push(Diagnostic::SchemaParseError {
+                    id: ev.id.clone(),
+                    version: ev.version.clone(),
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
+        let mut parsed_keys: BTreeMap<String, KeyType> = BTreeMap::new();
+        for (local_key, ty_str) in &doc.keys {
+            if let Some(kt) = KeyType::from_type_name(ty_str) {
+                parsed_keys.insert(local_key.clone(), kt);
+            }
+        }
+        by_namespace
+            .entry(doc.namespace)
+            .or_default()
+            .push((ev.id.clone(), ev.version.clone(), parsed_keys));
+    }
+
+    let mut effective: BTreeMap<String, KeyType> = BTreeMap::new();
+    let mut conflicted: BTreeSet<String> = BTreeSet::new();
+
+    for (namespace, tips) in &by_namespace {
+        let mut all_local_keys: BTreeSet<&str> = BTreeSet::new();
+        for (_, _, keys) in tips {
+            for k in keys.keys() {
+                all_local_keys.insert(k.as_str());
+            }
+        }
+
+        for local_key in all_local_keys {
+            let full_key = format!("{namespace}::{local_key}");
+            if tips.len() == 1 {
+                if let Some(&ty) = tips[0].2.get(local_key) {
+                    effective.insert(full_key, ty);
+                }
+                continue;
+            }
+
+            let per_tip: Vec<Option<KeyType>> = tips
+                .iter()
+                .map(|(_, _, keys)| keys.get(local_key).copied())
+                .collect();
+            let first = per_tip[0];
+            if let Some(agreed) = first
+                && per_tip.iter().all(|t| *t == Some(agreed))
+            {
+                effective.insert(full_key, agreed);
+            } else {
+                conflicted.insert(full_key.clone());
+                let declared_types: Vec<String> = per_tip
+                    .iter()
+                    .map(|t| {
+                        t.map(|kt| kt.type_name().to_owned())
+                            .unwrap_or_else(|| "<absent>".to_owned())
+                    })
+                    .collect();
+                let distinct_ids: BTreeSet<&str> =
+                    tips.iter().map(|(id, _, _)| id.as_str()).collect();
+                let reason = if distinct_ids.len() > 1 {
+                    format!(
+                        "{} schema identities claim namespace `{namespace}` and disagree on `{full_key}`",
+                        distinct_ids.len()
+                    )
+                } else {
+                    format!(
+                        "schema kino for namespace `{namespace}` is forked ({} heads) and heads disagree on `{full_key}`",
+                        tips.len()
+                    )
+                };
+                diagnostics.push(Diagnostic::SchemaConflict {
+                    namespace: namespace.clone(),
+                    key: full_key,
+                    declared_types,
+                    reason,
+                });
+            }
+        }
+    }
+
+    // Merge programmatic `IndexOptions::key_types` as fallback; schema kinos win
+    // where both exist, emitting a diagnostic on disagreement. Bare keys cannot
+    // be overridden (enforced by `effective_key_type`).
+    for (k, &opt_ty) in fallback_key_types {
+        if !k.contains("::") {
+            continue;
+        }
+        if conflicted.contains(k) {
+            continue;
+        }
+        if let Some(&schema_ty) = effective.get(k) {
+            if schema_ty != opt_ty {
+                let ns = k.split_once("::").map(|(ns, _)| ns).unwrap_or("");
+                diagnostics.push(Diagnostic::SchemaConflict {
+                    namespace: ns.to_owned(),
+                    key: k.clone(),
+                    declared_types: vec![
+                        schema_ty.type_name().to_owned(),
+                        opt_ty.type_name().to_owned(),
+                    ],
+                    reason: format!(
+                        "schema kino declares `{k}` as `{}` while IndexOptions declared `{}` (schema kino wins)",
+                        schema_ty.type_name(),
+                        opt_ty.type_name()
+                    ),
+                });
+            }
+        } else {
+            effective.insert(k.clone(), opt_ty);
+        }
+    }
+
+    Ok(effective)
 }
 
 fn read_blob_opt(store: &ContentStore, hash: &Hash) -> Result<Option<Vec<u8>>, IndexError> {

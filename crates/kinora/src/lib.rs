@@ -20,5 +20,6 @@ pub mod repack;
 pub mod resolve;
 pub mod root;
 pub mod roots;
+pub mod schema;
 pub mod store;
 pub mod validate;

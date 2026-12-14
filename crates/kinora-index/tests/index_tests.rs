@@ -1248,3 +1248,202 @@ fn single_bare_list_value_is_not_legacy_csv() {
         other => panic!("unexpected diagnostic: {other:?}"),
     }
 }
+
+#[test]
+fn schema_kino_two_pass_load_types_fields_and_extracts_edges() {
+    let (_tmp, root) = setup_store();
+
+    let schema_body = br#"
+namespace kudo
+keys {
+  kind        string
+  context     ref
+  supports    list<ref>
+  attempt     int
+  due         time
+  check       bool
+}
+"#;
+    put_kino(
+        &root,
+        "schema",
+        schema_body,
+        "2026-12-14T10:00:00Z",
+        meta(&[("name", "kudo-schema")]),
+        None,
+        vec![],
+    );
+
+    let ctx = put_kino(
+        &root,
+        "markdown",
+        b"context body",
+        "2026-12-14T10:01:00Z",
+        meta(&[("kudo::kind", "context")]),
+        None,
+        vec![],
+    );
+    let item = put_kino(
+        &root,
+        "markdown",
+        b"item body",
+        "2026-12-14T10:02:00Z",
+        meta(&[
+            ("kudo::kind", "item"),
+            ("kudo::context", &ctx.id),
+            ("kudo::supports", &format!("({})", ctx.id)),
+            ("kudo::attempt", "12"),
+            ("kudo::due", "2026-12-20T00:00:00Z"),
+            ("kudo::check", "true"),
+        ]),
+        None,
+        vec![],
+    );
+
+    // Commit so schema lands in `schemas` root and is read through root-entry API.
+    kinora::commit::commit_all(
+        &root,
+        kinora::commit::CommitParams {
+            author: "t".into(),
+            provenance: "test".into(),
+            ts: "2026-12-14T10:03:00Z".into(),
+        },
+    )
+    .unwrap();
+
+    // Load with EMPTY IndexOptions — all types come from the persisted schema kino!
+    let idx = Index::load(&root, IndexOptions::default()).unwrap();
+    assert!(idx.diagnostics().is_empty(), "diags: {:?}", idx.diagnostics());
+
+    // Numeric range query proves `kudo::attempt` was typed as `int` (12 > 2, whereas lex "12" < "2").
+    let hits = idx.query(
+        &Pred::range("kudo::attempt", Some(PredValue::Int(2)), None),
+        PredScope::Tip,
+    );
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, item.id);
+
+    // Metadata ref edges extracted from `kudo::context` and `kudo::supports`.
+    let ctx_edges = idx.edges_from(&item.id, Some(EdgeSource::Metadata), Some("kudo::context"));
+    assert_eq!(ctx_edges.len(), 1);
+    assert_eq!(ctx_edges[0].target, EdgeTarget::Identity(ctx.id.clone()));
+
+    let sup_edges = idx.edges_from(&item.id, Some(EdgeSource::Metadata), Some("kudo::supports"));
+    assert_eq!(sup_edges.len(), 1);
+    assert_eq!(sup_edges[0].target, EdgeTarget::Identity(ctx.id));
+}
+
+#[test]
+fn schema_fork_and_multi_identity_conflicts_type_agreed_keys_and_fallback_disagreed() {
+    let (_tmp, root) = setup_store();
+
+    // Base schema kino forked into two heads: agree on `attempt: int`, disagree on `score` (int vs bool).
+    let base = put_kino(
+        &root,
+        "schema",
+        b"namespace ext\nkeys {\n  attempt int\n}\n",
+        "2026-12-14T10:00:00Z",
+        meta(&[("name", "ext-schema")]),
+        None,
+        vec![],
+    );
+    put_kino(
+        &root,
+        "schema",
+        b"namespace ext\nkeys {\n  attempt int\n  score int\n}\n",
+        "2026-12-14T10:01:00Z",
+        meta(&[("name", "ext-schema")]),
+        Some(base.id.clone()),
+        vec![base.hash.clone()],
+    );
+    put_kino(
+        &root,
+        "schema",
+        b"namespace ext\nkeys {\n  attempt int\n  score bool\n}\n",
+        "2026-12-14T10:02:00Z",
+        meta(&[("name", "ext-schema")]),
+        Some(base.id.clone()),
+        vec![base.hash.clone()],
+    );
+
+    // Two distinct identities claiming namespace `dup`, disagreeing on `flag`.
+    put_kino(
+        &root,
+        "schema",
+        b"namespace dup\nkeys {\n  shared int\n  flag bool\n}\n",
+        "2026-12-14T10:03:00Z",
+        meta(&[("name", "dup-a")]),
+        None,
+        vec![],
+    );
+    put_kino(
+        &root,
+        "schema",
+        b"namespace dup\nkeys {\n  shared int\n  flag int\n}\n",
+        "2026-12-14T10:04:00Z",
+        meta(&[("name", "dup-b")]),
+        None,
+        vec![],
+    );
+
+    let doc = put_kino(
+        &root,
+        "markdown",
+        b"doc",
+        "2026-12-14T10:05:00Z",
+        meta(&[
+            ("ext::attempt", "10"),
+            ("ext::score", "99"),
+            ("dup::shared", "7"),
+            ("dup::flag", "raw-string"),
+        ]),
+        None,
+        vec![],
+    );
+
+    // IndexOptions also declares `ext::fallback_int` (fallback) and disagrees on `ext::attempt`.
+    let opts = IndexOptions::default()
+        .with_key_type("ext::fallback_int", KeyType::Scalar(ScalarType::Int))
+        .with_key_type("ext::attempt", KeyType::Scalar(ScalarType::String));
+
+    let idx = Index::load(&root, opts).unwrap();
+
+    // Agreed key `ext::attempt` is typed as `int` (schema kino won over IndexOptions::String).
+    let attempt_hits = idx.query(
+        &Pred::range("ext::attempt", Some(PredValue::Int(5)), None),
+        PredScope::Tip,
+    );
+    assert_eq!(attempt_hits.len(), 1);
+    assert_eq!(attempt_hits[0].id, doc.id);
+
+    // Disagreed key `ext::score` fell back to plain string (string eq matches, int range does not).
+    let score_str = idx.query(&Pred::eq("ext::score", "99"), PredScope::Tip);
+    assert_eq!(score_str.len(), 1);
+    let score_int = idx.query(
+        &Pred::range("ext::score", Some(PredValue::Int(1)), None),
+        PredScope::Tip,
+    );
+    assert!(score_int.is_empty());
+
+    // Agreed key `dup::shared` is typed as `int`; disagreed `dup::flag` stayed plain string.
+    assert_eq!(
+        idx.query(&Pred::eq("dup::shared", PredValue::Int(7)), PredScope::Tip).len(),
+        1
+    );
+    assert_eq!(
+        idx.query(&Pred::eq("dup::flag", "raw-string"), PredScope::Tip).len(),
+        1
+    );
+
+    let conflicts: Vec<_> = idx
+        .diagnostics()
+        .into_iter()
+        .filter_map(|d| match d {
+            Diagnostic::SchemaConflict { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    assert!(conflicts.contains(&"ext::score".to_owned()), "conflicts: {conflicts:?}");
+    assert!(conflicts.contains(&"dup::flag".to_owned()), "conflicts: {conflicts:?}");
+    assert!(conflicts.contains(&"ext::attempt".to_owned()), "conflicts: {conflicts:?}");
+}

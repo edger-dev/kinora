@@ -106,7 +106,10 @@ pub fn render(
             Err(e) => return Err(RenderError::Resolve(e)),
         };
         let kind = resolved.head.kind.clone();
-        if kind == "root" || kind == crate::commit_archive::ARCHIVE_CONTENT_KIND {
+        if kind == "root"
+            || kind == crate::commit_archive::ARCHIVE_CONTENT_KIND
+            || kind == crate::schema::SCHEMA_KIND
+        {
             continue;
         }
         // Inline-only kinos (`metadata inline=true`) are composable as

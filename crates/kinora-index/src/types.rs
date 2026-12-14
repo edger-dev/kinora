@@ -29,6 +29,43 @@ pub enum KeyType {
     Links,
 }
 
+impl KeyType {
+    /// Parse a schema type name (`string`, `time`, `int`, `bool`, `ref`, `links`,
+    /// `list<string>`, `list<time>`, `list<int>`, `list<bool>`, `list<ref>`).
+    pub fn from_type_name(s: &str) -> Option<Self> {
+        match s {
+            "string" => Some(Self::Scalar(ScalarType::String)),
+            "time" => Some(Self::Scalar(ScalarType::Time)),
+            "int" => Some(Self::Scalar(ScalarType::Int)),
+            "bool" => Some(Self::Scalar(ScalarType::Bool)),
+            "ref" => Some(Self::Scalar(ScalarType::Ref)),
+            "links" => Some(Self::Links),
+            "list<string>" => Some(Self::List(ScalarType::String)),
+            "list<time>" => Some(Self::List(ScalarType::Time)),
+            "list<int>" => Some(Self::List(ScalarType::Int)),
+            "list<bool>" => Some(Self::List(ScalarType::Bool)),
+            "list<ref>" => Some(Self::List(ScalarType::Ref)),
+            _ => None,
+        }
+    }
+
+    pub fn type_name(self) -> &'static str {
+        match self {
+            Self::Scalar(ScalarType::String) => "string",
+            Self::Scalar(ScalarType::Time) => "time",
+            Self::Scalar(ScalarType::Int) => "int",
+            Self::Scalar(ScalarType::Bool) => "bool",
+            Self::Scalar(ScalarType::Ref) => "ref",
+            Self::Links => "links",
+            Self::List(ScalarType::String) => "list<string>",
+            Self::List(ScalarType::Time) => "list<time>",
+            Self::List(ScalarType::Int) => "list<int>",
+            Self::List(ScalarType::Bool) => "list<bool>",
+            Self::List(ScalarType::Ref) => "list<ref>",
+        }
+    }
+}
+
 /// One typed reference item inside a `links` metadata value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LinkItem {
@@ -213,6 +250,17 @@ pub enum Diagnostic {
     SupersedesCycle {
         subject: KinoId,
         members: Vec<KinoId>,
+    },
+    SchemaParseError {
+        id: KinoId,
+        version: VersionHash,
+        reason: String,
+    },
+    SchemaConflict {
+        namespace: String,
+        key: String,
+        declared_types: Vec<String>,
+        reason: String,
     },
 }
 

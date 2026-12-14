@@ -155,6 +155,9 @@ impl Config {
         roots
             .entry("commits".to_owned())
             .or_insert(RootPolicy::Never);
+        roots
+            .entry(crate::schema::SCHEMAS_ROOT.to_owned())
+            .or_insert(RootPolicy::Never);
         Ok(Self { repo_url: raw.repo_url, roots })
     }
 
@@ -192,6 +195,10 @@ mod tests {
                 (
                     "inbox".to_owned(),
                     RootPolicy::MaxAge(DEFAULT_INBOX_POLICY.to_owned()),
+                ),
+                (
+                    crate::schema::SCHEMAS_ROOT.to_owned(),
+                    RootPolicy::Never,
                 ),
             ]),
         }
@@ -286,7 +293,8 @@ mod tests {
             Some(&RootPolicy::MaxAge(DEFAULT_INBOX_POLICY.to_owned()))
         );
         assert_eq!(c.roots.get("commits"), Some(&RootPolicy::Never));
-        assert_eq!(c.roots.len(), 2);
+        assert_eq!(c.roots.get("schemas"), Some(&RootPolicy::Never));
+        assert_eq!(c.roots.len(), 3);
     }
 
     #[test]
@@ -320,13 +328,14 @@ roots {
 }
 "#;
         let c = Config::from_styx(input).unwrap();
-        assert_eq!(c.roots.len(), 3);
+        assert_eq!(c.roots.len(), 4);
         assert_eq!(c.roots.get("rfcs"), Some(&RootPolicy::Never));
         assert_eq!(
             c.roots.get("inbox"),
             Some(&RootPolicy::MaxAge(DEFAULT_INBOX_POLICY.to_owned()))
         );
         assert_eq!(c.roots.get("commits"), Some(&RootPolicy::Never));
+        assert_eq!(c.roots.get("schemas"), Some(&RootPolicy::Never));
     }
 
     #[test]
@@ -406,6 +415,7 @@ roots {
                 ("inbox".into(), RootPolicy::MaxAge("30d".into())),
                 ("rfcs".into(), RootPolicy::Never),
                 ("designs".into(), RootPolicy::KeepLastN(10)),
+                ("schemas".into(), RootPolicy::Never),
             ]),
         };
         let s = c.to_styx().unwrap();

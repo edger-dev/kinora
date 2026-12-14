@@ -3,7 +3,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::event::{Event, EventError};
+use crate::hash::Hash;
 use crate::ledger::{Ledger, LedgerError};
+use crate::resolve::{ResolveError, Resolver};
 use crate::store::{ContentStore, StoreError};
 use crate::validate::{self, ValidationError};
 
@@ -19,6 +21,8 @@ pub enum StoreKinoError {
     Event(#[from] EventError),
     #[error(transparent)]
     Validation(#[from] ValidationError),
+    #[error(transparent)]
+    Resolve(#[from] ResolveError),
     #[error(".kinora/ not found at {}; run `kinora init` first", .path.display())]
     KinoraMissing { path: PathBuf },
     #[error("--parents requires --id: cannot infer identity from parents without walking the ledger DAG")]
@@ -111,6 +115,64 @@ pub fn store_kino(
     let lineage = event_hash.shorthash().to_owned();
 
     Ok(StoredKino { event, lineage, was_new_lineage })
+}
+
+/// Idempotent store helper (RFC-0007 Phase 3): compares the candidate content
+/// hash, kind, and metadata map against the identity's sole current head and
+/// writes only when they differ.
+///
+/// - For a birth (`id: None, parents: []`), the candidate identity is
+///   `BLAKE3(content)`. If that identity already exists with a single head
+///   matching `(hash, kind, metadata)`, returns `was_new_lineage: false`
+///   without writing a duplicate staged birth event with a fresh `ts`.
+/// - For an existing identity (`id: Some(id)`), if the identity has a single
+///   current head matching `(hash, kind, metadata)`, returns
+///   `was_new_lineage: false` without hitting `SelfParenting` or leaking a
+///   staged event. If it differs and `params.parents` is empty, chains onto
+///   the sole current head automatically.
+#[fastrace::trace]
+pub fn store_if_changed(
+    kinora_root: &Path,
+    mut params: StoreKinoParams,
+) -> Result<StoredKino, StoreKinoError> {
+    if !kinora_root.exists() {
+        return Err(StoreKinoError::KinoraMissing {
+            path: kinora_root.to_path_buf(),
+        });
+    }
+    if params.id.is_none() && !params.parents.is_empty() {
+        return Err(StoreKinoError::ParentsWithoutId);
+    }
+
+    let content_hash = Hash::of_content(&params.content);
+    let content_hex = content_hash.as_hex().to_owned();
+    let target_id = params
+        .id
+        .clone()
+        .unwrap_or_else(|| content_hex.clone());
+
+    let resolver = Resolver::load(kinora_root)?;
+    if let Some(identity) = resolver.identities().get(&target_id)
+        && identity.heads.len() == 1
+    {
+        let head = &identity.heads[0];
+        if head.hash == content_hex
+            && head.kind == params.kind
+            && head.metadata == params.metadata
+        {
+            let lineage = head.event_hash()?.shorthash().to_owned();
+            return Ok(StoredKino {
+                event: head.clone(),
+                lineage,
+                was_new_lineage: false,
+            });
+        }
+        if params.id.is_some() && params.parents.is_empty() {
+            params.parents = vec![head.hash.clone()];
+        }
+    }
+
+    store_kino(kinora_root, params)
 }
 
 #[cfg(test)]
@@ -271,5 +333,47 @@ mod tests {
         let root = kinora_root(tmp.path());
         let err = store_kino(&root, params("markdown", b"x")).unwrap_err();
         assert!(matches!(err, StoreKinoError::KinoraMissing { .. }));
+    }
+
+    #[test]
+    fn store_if_changed_birth_with_fresh_ts_does_not_leak_staged_event() {
+        let (_tmp, root) = setup();
+        let first = store_if_changed(&root, params("markdown", b"same")).unwrap();
+        assert!(first.was_new_lineage);
+
+        let mut p2 = params("markdown", b"same");
+        p2.ts = "2026-04-18T10:05:00Z".into();
+        let second = store_if_changed(&root, p2).unwrap();
+        assert!(!second.was_new_lineage);
+        assert_eq!(second.event.id, first.event.id);
+        assert_eq!(second.event.ts, first.event.ts);
+
+        let events = Ledger::new(&root).read_all_events().unwrap();
+        assert_eq!(events.len(), 1, "must not leak duplicate staged birth event");
+    }
+
+    #[test]
+    fn store_if_changed_version_noop_avoids_self_parenting_and_writes_on_diff() {
+        let (_tmp, root) = setup();
+        let birth = store_if_changed(&root, params("markdown", b"v1")).unwrap();
+        assert!(birth.was_new_lineage);
+
+        // Unchanged version update with explicit id + parents -> no-op, no SelfParenting error.
+        let mut noop = params("markdown", b"v1");
+        noop.id = Some(birth.event.id.clone());
+        noop.parents = vec![birth.event.hash.clone()];
+        noop.ts = "2026-04-18T10:01:00Z".into();
+        let res = store_if_changed(&root, noop).unwrap();
+        assert!(!res.was_new_lineage);
+        assert_eq!(Ledger::new(&root).read_all_events().unwrap().len(), 1);
+
+        // Changed content with id only (empty parents) -> chains onto sole head.
+        let mut update = params("markdown", b"v2");
+        update.id = Some(birth.event.id.clone());
+        update.ts = "2026-04-18T10:02:00Z".into();
+        let v2 = store_if_changed(&root, update).unwrap();
+        assert!(v2.was_new_lineage);
+        assert_eq!(v2.event.parents, vec![birth.event.hash]);
+        assert_eq!(Ledger::new(&root).read_all_events().unwrap().len(), 2);
     }
 }

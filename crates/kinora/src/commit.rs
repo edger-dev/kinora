@@ -50,6 +50,10 @@ use crate::store::{ContentStore, StoreError};
 /// archives are never dropped on age/window.
 pub const COMMITS_ROOT: &str = "commits";
 
+/// Name of the reserved root that holds `kind == "schema"` kinos (RFC-0007
+/// Phase 3). Auto-provisioned by `Config::from_styx` with `RootPolicy::Never`.
+pub const SCHEMAS_ROOT: &str = crate::schema::SCHEMAS_ROOT;
+
 /// A single live assign candidate surfaced in `AmbiguousAssign` so callers
 /// (notably the CLI) can render the D2 resolution hint without re-loading
 /// the staged ledger.
@@ -440,7 +444,8 @@ pub fn build_root(
 
     let mut entries: Vec<RootEntry> = Vec::with_capacity(by_id.len());
     for (id, group) in by_id {
-        let target_name = route_kino(&id, &live_assigns, declared_roots, owned)?;
+        let kind = group.first().map(|e| e.kind.as_str()).unwrap_or("");
+        let target_name = route_kino(&id, kind, &live_assigns, declared_roots, owned)?;
         if target_name != root_name {
             continue;
         }
@@ -571,16 +576,24 @@ fn kino_target_root(
 ///    silently falling to `inbox`. This is what fixes the "metadata-only
 ///    rename not reflected in the committed root" footgun (kinora-egur) and
 ///    keeps re-versioning from splitting a kino across roots.
-/// 3. A brand-new kino with no prior owner and no assign defaults to `inbox`.
+/// 3. A brand-new kino with no prior owner and no assign defaults to `schemas`
+///    when `kind == "schema"`, and `inbox` otherwise.
 fn route_kino(
     id: &str,
+    kind: &str,
     live_assigns: &[(Hash, AssignEvent)],
     declared_roots: &BTreeSet<String>,
     owned: &BTreeMap<String, String>,
 ) -> Result<String, CommitError> {
     match kino_target_root(id, live_assigns, declared_roots)? {
         Some(t) => Ok(t),
-        None => Ok(owned.get(id).cloned().unwrap_or_else(|| "inbox".to_owned())),
+        None => Ok(owned.get(id).cloned().unwrap_or_else(|| {
+            if kind == crate::schema::SCHEMA_KIND {
+                SCHEMAS_ROOT.to_owned()
+            } else {
+                "inbox".to_owned()
+            }
+        })),
     }
 }
 
@@ -1030,9 +1043,10 @@ fn collect_owned_staged_events<'e>(
             continue;
         }
         // Must match `build_root`'s routing exactly (route_kino: live assign,
-        // then inherited prior root, then inbox) — otherwise a root would
-        // archive/prune events it didn't actually commit, losing lineage.
-        if route_kino(&e.id, &live_assigns, declared_roots, owned_roots)? == root_name {
+        // then inherited prior root, then schemas for schema kinos / inbox) —
+        // otherwise a root would archive/prune events it didn't actually commit,
+        // losing lineage.
+        if route_kino(&e.id, &e.kind, &live_assigns, declared_roots, owned_roots)? == root_name {
             owned.push(e);
         }
     }
@@ -1370,7 +1384,7 @@ fn prune_staged_events(
         if !e.is_store_event() || e.kind == "root" {
             continue;
         }
-        if route_kino(&e.id, &live_assigns, declared_roots, owned_roots)? == root_name {
+        if route_kino(&e.id, &e.kind, &live_assigns, declared_roots, owned_roots)? == root_name {
             owned_stores_by_id.entry(e.id.clone()).or_default().push(e);
         }
     }
@@ -2045,7 +2059,7 @@ roots {
         // Non-commits roots run in name order (auto-provisioned `inbox`
         // included), then `commits` iterates last so it can consume the
         // archive-assigns the other roots just produced.
-        assert_eq!(names, vec!["alpha", "inbox", "main", "zeta", "commits"]);
+        assert_eq!(names, vec!["alpha", "inbox", "main", "schemas", "zeta", "commits"]);
         assert!(
             entries.iter().all(|(_, r)| r.is_ok()),
             "every root should have committed cleanly: {entries:?}"
@@ -2154,15 +2168,51 @@ roots {
         // entries.
         let (_t, root) = setup();
         let entries = commit_all(&root, params("yj", "2026-04-19T10:00:00Z")).unwrap();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         let names: Vec<_> = entries.iter().map(|(n, _)| n.clone()).collect();
         // `commits` always runs last so it can sweep up archive-assigns.
-        assert_eq!(names, vec!["inbox", "commits"]);
+        assert_eq!(names, vec!["inbox", "schemas", "commits"]);
         for (_name, result) in &entries {
             let res = result.as_ref().unwrap();
             assert!(res.new_version.is_none());
             assert!(res.prior_version.is_none());
         }
+    }
+
+    #[test]
+    fn commit_routes_unassigned_schema_kinos_to_schemas_never_inbox() {
+        let (_t, root) = setup();
+        let schema = store_kino(
+            &root,
+            StoreKinoParams {
+                kind: "schema".into(),
+                content: b"namespace kudo\nkeys {\n  due time\n}\n".to_vec(),
+                author: "yj".into(),
+                provenance: "test".into(),
+                ts: "2026-04-19T10:00:00Z".into(),
+                metadata: BTreeMap::from([("name".into(), "kudo-schema".into())]),
+                id: None,
+                parents: vec![],
+            },
+        )
+        .unwrap();
+
+        let entries = commit_all(&root, params("yj", "2026-04-19T10:00:01Z")).unwrap();
+        let by_name: BTreeMap<_, _> = entries.into_iter().collect();
+        assert!(
+            by_name["inbox"].as_ref().unwrap().new_version.is_none(),
+            "schema kino must never route to inbox"
+        );
+        let schemas_hash = by_name["schemas"]
+            .as_ref()
+            .unwrap()
+            .new_version
+            .as_ref()
+            .expect("schema kino should route to schemas");
+        let bytes = ContentStore::new(&root).read(schemas_hash).unwrap();
+        let rk = RootKinograph::parse(&bytes).unwrap();
+        assert_eq!(rk.entries.len(), 1);
+        assert_eq!(rk.entries[0].id, schema.event.id);
     }
 
     // ------------------------------------------------------------------
