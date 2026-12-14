@@ -1189,3 +1189,62 @@ fn loading_from_legacy_pointer_aside_and_conflict_copy() {
         assert!(idx.contains_id(id), "missing kino {id} from legacy/aside/conflict root");
     }
 }
+
+#[test]
+fn single_bare_list_value_is_not_legacy_csv() {
+    let (_tmp, root) = setup_store();
+
+    let target = put_kino(&root, "markdown", b"target", "2026-12-14T10:00:00Z", meta(&[]), None, vec![]);
+    let single = put_kino(
+        &root,
+        "markdown",
+        b"single-bare",
+        "2026-12-14T10:01:00Z",
+        meta(&[
+            ("tags", "design-principle"),
+            ("links", &format!("blocks:{}", target.id)),
+        ]),
+        None,
+        vec![],
+    );
+    let csv = put_kino(
+        &root,
+        "markdown",
+        b"multi-csv",
+        "2026-12-14T10:02:00Z",
+        meta(&[("tags", "alpha,beta")]),
+        None,
+        vec![],
+    );
+
+    let idx = Index::load(&root, IndexOptions::default()).unwrap();
+
+    // Single bare value parses as a 1-item list and matches `eq`, with NO LegacyCsvList diagnostic.
+    let single_matches = idx.query(&Pred::eq("tags", "design-principle"), PredScope::Tip);
+    assert_eq!(single_matches.len(), 1);
+    assert_eq!(single_matches[0].id, single.id);
+
+    let single_links = idx.edges_from(&single.id, Some(EdgeSource::Metadata), Some("blocks"));
+    assert_eq!(single_links.len(), 1);
+    assert_eq!(single_links[0].target, EdgeTarget::Identity(target.id.clone()));
+
+    // Comma-separated value parses as a 2-item list AND emits LegacyCsvList.
+    let csv_matches = idx.query(&Pred::eq("tags", "beta"), PredScope::Tip);
+    assert_eq!(csv_matches.len(), 1);
+    assert_eq!(csv_matches[0].id, csv.id);
+
+    let csv_diags: Vec<_> = idx
+        .diagnostics()
+        .into_iter()
+        .filter(|d| matches!(d, Diagnostic::LegacyCsvList { .. }))
+        .collect();
+    assert_eq!(
+        csv_diags.len(),
+        1,
+        "only the comma-separated value should emit LegacyCsvList: {csv_diags:?}"
+    );
+    match &csv_diags[0] {
+        Diagnostic::LegacyCsvList { raw, .. } => assert_eq!(raw, "alpha,beta"),
+        other => panic!("unexpected diagnostic: {other:?}"),
+    }
+}

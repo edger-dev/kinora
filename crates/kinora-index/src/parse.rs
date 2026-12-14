@@ -206,7 +206,7 @@ fn parse_list_value(
                 return TypedValue::ParseFallback(raw.to_owned());
             }
         }
-    } else {
+    } else if trimmed.contains(',') {
         diagnostics.push(Diagnostic::LegacyCsvList {
             event_hash: event_hash.clone(),
             key: key.to_owned(),
@@ -218,6 +218,8 @@ fn parse_list_value(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect()
+    } else {
+        vec![trimmed.to_owned()]
     };
 
     let mut parsed = Vec::with_capacity(raw_items.len());
@@ -270,7 +272,7 @@ fn parse_links_value(
                 return TypedValue::ParseFallback(raw.to_owned());
             }
         }
-    } else {
+    } else if trimmed.contains(',') {
         diagnostics.push(Diagnostic::LegacyCsvList {
             event_hash: event_hash.clone(),
             key: key.to_owned(),
@@ -282,6 +284,8 @@ fn parse_links_value(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect()
+    } else {
+        vec![trimmed.to_owned()]
     };
 
     let mut links = Vec::with_capacity(raw_items.len());
