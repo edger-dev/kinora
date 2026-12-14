@@ -1,0 +1,2 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"store","kind":"markdown","id":"e298936a4101424c40e9fb074339e73b7c44c1b8a1457b8a32cd5460589bf0b7","hash":"768ce805742e6b74e03173431279283366c05eb8eb8574f25c147ba4fd64e802","parents":["072e4102b9a89e53c064c2f22b0240ddede27aacb56943fcd5d5c1ab49ffee2c"],"ts":"2026-12-14T11:11:52.987786668Z","author":"YJ Park","provenance":"RFC-0007 Phase 2: mark typed-links draft superseded by RFC-0007","metadata":{"name":"Typed non-composition links between kinos + reverse lookup"}}
