@@ -10,7 +10,7 @@ pub struct Cli {
     pub repo_root: Option<String>,
 
     /// Emit machine-readable JSON instead of the human-readable summary.
-    /// Currently honored by `store`; other commands ignore it for now.
+    /// Honored by `store`, `list`, `links`, `backlinks`, and `check`.
     #[facet(args::named, default)]
     pub json: bool,
 
@@ -127,6 +127,57 @@ pub enum Command {
         #[facet(args::named, default)]
         all_heads: bool,
     },
+
+    /// List kinos (id, current version, kind, and name), optionally filtered
+    /// to a single root. Empty roots return zero entries cleanly.
+    List {
+        /// Optional root name to filter by (e.g. `specs`, `tasks`, `inbox`).
+        #[facet(args::positional, default)]
+        root: Option<String>,
+    },
+
+    /// Show outgoing edges from a kino (by 64-hex id or name).
+    Links {
+        /// Either a 64-hex identity hash or a metadata `name`.
+        #[facet(args::positional)]
+        target: String,
+
+        /// Filter by edge source: `content`, `kinograph`, `metadata`, or `parent`.
+        #[facet(args::named, default)]
+        source: Option<String>,
+
+        /// Filter by edge type (e.g. `ref`, `entry`, `parent`, `supersedes`, or a metadata key).
+        #[facet(args::named, default)]
+        r#type: Option<String>,
+
+        /// Include edges from historical (non-tip) versions as well as current tips.
+        #[facet(args::named, default)]
+        history: bool,
+    },
+
+    /// Show incoming edges targeting a kino (by 64-hex id or name).
+    Backlinks {
+        /// Either a 64-hex identity hash or a metadata `name`.
+        #[facet(args::positional)]
+        target: String,
+
+        /// Filter by edge source: `content`, `kinograph`, `metadata`, or `parent`.
+        #[facet(args::named, default)]
+        source: Option<String>,
+
+        /// Filter by edge type (e.g. `ref`, `entry`, `parent`, `supersedes`, or a metadata key).
+        #[facet(args::named, default)]
+        r#type: Option<String>,
+
+        /// Include edges from historical (non-tip) versions as well as current tips.
+        #[facet(args::named, default)]
+        history: bool,
+    },
+
+    /// Check the store index for dangling edges, parse fallbacks, legacy CSV
+    /// values, contested heads/supersedes, root disputes, and incomplete roots.
+    /// Exits non-zero when there are errors; exits 0 when clean or warnings-only.
+    Check {},
 
     /// Commit every root declared in `.kinora/config.styx` into a new
     /// `kind: root` kinograph version. Reads every event under

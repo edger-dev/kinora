@@ -6,6 +6,7 @@ use kinora::event::Event;
 use kinora::hash::{Hash, SHORTHASH_LEN};
 use kinora::paths::kinora_root;
 use kinora::resolve::{ResolveError, Resolved, Resolver};
+use kinora_index::{Index, IndexOptions};
 
 use crate::common::{find_repo_root, CliError};
 
@@ -29,37 +30,48 @@ pub fn run_resolve(cwd: &Path, args: ResolveRunArgs) -> Result<ResolveOutcome, C
 
     let resolver = Resolver::load(&kin_root)?;
 
+    let id = if looks_like_hash(&args.name_or_id) {
+        args.name_or_id.clone()
+    } else {
+        resolve_name_via_index(&kin_root, &args.name_or_id)?
+    };
+
     if let Some(version) = args.version.as_deref() {
-        // --version requires an identity hash up front: names are matched
-        // against the *current* head's metadata, so resolving a name at a
-        // prior version isn't meaningful without first resolving the id.
-        let id = if looks_like_hash(&args.name_or_id) {
-            args.name_or_id.clone()
-        } else {
-            resolver.resolve_by_name(&args.name_or_id)?.id
-        };
         let resolved = resolver.resolve_at_version(&id, version)?;
         return Ok(ResolveOutcome::Content(Box::new(resolved)));
     }
 
-    match resolve_initial(&resolver, &args.name_or_id) {
+    match resolver.resolve_by_id(&id) {
         Ok(resolved) => Ok(ResolveOutcome::Content(Box::new(resolved))),
-        Err(CliError::Resolve(ResolveError::MultipleHeads { id, heads, .. })) if args.all_heads => {
+        Err(ResolveError::MultipleHeads { id, heads, .. }) if args.all_heads => {
             Ok(ResolveOutcome::AllHeads { id, heads })
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
-fn resolve_initial(resolver: &Resolver, name_or_id: &str) -> Result<Resolved, CliError> {
-    if looks_like_hash(name_or_id) {
-        Ok(resolver.resolve_by_id(name_or_id)?)
-    } else {
-        Ok(resolver.resolve_by_name(name_or_id)?)
+/// Resolve a kino name to its unique identity hash via `kinora-index`.
+pub fn resolve_name_via_index(kin_root: &Path, name: &str) -> Result<String, CliError> {
+    let index = Index::load(kin_root, IndexOptions::default())?;
+    resolve_name_in_index(&index, name)
+}
+
+/// Resolve a kino name against an already-loaded `Index`.
+pub fn resolve_name_in_index(index: &Index, name: &str) -> Result<String, CliError> {
+    let ids = index.name_to_ids(name);
+    match ids.len() {
+        0 => Err(CliError::Resolve(ResolveError::NotFound {
+            query: name.to_owned(),
+        })),
+        1 => Ok(ids.into_iter().next().unwrap_or_default()),
+        _ => Err(CliError::Resolve(ResolveError::AmbiguousName {
+            name: name.to_owned(),
+            ids,
+        })),
     }
 }
 
-fn looks_like_hash(s: &str) -> bool {
+pub fn looks_like_hash(s: &str) -> bool {
     Hash::from_str(s).is_ok()
 }
 

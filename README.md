@@ -124,6 +124,27 @@ The kino format will evolve. Since humans don't hand-edit markdown files, automa
 | IDs | ULID or similar | Sortable by time, globally unique, no coordination needed |
 | Schema Enforcement | Custom linter / migrator | Keeps all kinos conformant as the format evolves |
 
+## CLI Reference
+
+Run `kinora --help` or `kinora <cmd> --help` for full flags. Global flags:
+`-C <PATH>` / `--repo-root <PATH>` and `--json` (honored by `store`, `list`,
+`links`, `backlinks`, and `check`).
+
+| Command | Purpose |
+|---------|---------|
+| `kinora store <kind> [path] --provenance <p>` | Store content as a kino (birth or new version with `--id` / `--parents`, optional `--name`, `-m KEY=VALUE`, `--root`) |
+| `kinora assign <id\|name> <root>` | Assign a kino to a root |
+| `kinora resolve <id\|name> [--version <h>] [--all-heads]` | Resolve a kino by name (via `kinora-index`) or id and print its content |
+| `kinora list [root]` | List kinos (id, current version(s), kind, and name), optionally filtered to one root (works on empty roots) |
+| `kinora links <id\|name> [--source <src>] [--type <t>] [--history]` | Show outgoing edges (`content`, `kinograph`, `metadata`, `parent`) from a kino |
+| `kinora backlinks <id\|name> [--source <src>] [--type <t>] [--history]` | Show incoming edges targeting a kino (or an unresolved hash) |
+| `kinora check` | Check the store index for dangling edges, parse fallbacks, legacy CSV values, contested heads/supersedes, root disputes, and incomplete roots (non-zero exit on errors; exit 0 on clean or warnings-only) |
+| `kinora commit` | Commit staged events into declared roots under `.kinora/roots/` |
+| `kinora render` | Render committed kinos and kinographs into an mdbook |
+| `kinora reformat` | Migrate legacy kinograph blobs to styxl |
+| `kinora repack` | Commit and compact `.kinora/` into a fresh copy |
+| `kinora clone <src> <dst>` | Rebuild a `.kinora/` directory into a fresh target |
+
 ## Status
 
 Kinora is in the early design phase. This document captures the foundational principles from initial brainstorming. The following areas are identified for deeper exploration:

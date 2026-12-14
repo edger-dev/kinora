@@ -16,6 +16,7 @@ use kinora::render::RenderError;
 use kinora::resolve::ResolveError;
 use kinora::root::RootError;
 use kinora::store::StoreError;
+use kinora_index::IndexError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
@@ -35,6 +36,8 @@ pub enum CliError {
     EmptyRoot,
     #[error("`kinora clone` takes src/dst directly — `-C`/`--repo-root` is not supported here")]
     CloneWithRepoRoot,
+    #[error("unknown edge source `{got}`: expected `content`, `kinograph`, `metadata`, or `parent`")]
+    InvalidEdgeSource { got: String },
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(transparent)]
@@ -65,6 +68,8 @@ pub enum CliError {
     Extract(#[from] ExtractError),
     #[error(transparent)]
     GitEnum(#[from] EnumError),
+    #[error(transparent)]
+    Index(#[from] IndexError),
 }
 
 /// Walk up from `start` looking for a directory that contains `.kinora/`.

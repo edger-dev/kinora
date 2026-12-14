@@ -2,11 +2,14 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use assign::{format_assign_summary, run_assign, AssignRunArgs};
+use check::{format_check_human, format_check_json, run_check};
 use cli::{Cli, Command};
 use clone::{format_clone_summary, run_clone, CloneRunArgs};
 use commit::{render_commit_entry, run_commit, CommitRunArgs};
 use fastrace::collector::{Config as FastraceConfig, ConsoleReporter, SpanContext};
 use fastrace::Span;
+use links::{format_links_human, format_links_json, run_links, LinkDirection, LinksRunArgs};
+use list::{format_list_human, format_list_json, run_list, ListRunArgs};
 use logforth::append::{FastraceEvent, Stderr};
 use logforth::diagnostic::FastraceDiagnostic;
 use logforth::filter::env_filter::EnvFilterBuilder;
@@ -22,10 +25,13 @@ use rootcause::Report;
 use store::{format_store_json, format_store_summary, run_store, StoreRunArgs};
 
 mod assign;
+mod check;
 mod cli;
 mod clone;
 mod common;
 mod commit;
+mod links;
+mod list;
 mod reformat;
 mod render;
 mod repack;
@@ -272,6 +278,82 @@ fn run() -> ExitCode {
                 Err(e) => report_err("resolve", e),
             }
         }
+        Command::List { root } => match run_list(&cwd, ListRunArgs { root }) {
+            Ok(entries) => {
+                if json_output {
+                    println!("{}", format_list_json(&entries));
+                } else {
+                    print!("{}", format_list_human(&entries));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => report_err("list", e),
+        },
+        Command::Links {
+            target,
+            source,
+            r#type,
+            history,
+        } => {
+            let args = LinksRunArgs {
+                target,
+                source,
+                edge_type: r#type,
+                history,
+                direction: LinkDirection::Outgoing,
+            };
+            match run_links(&cwd, args) {
+                Ok(entries) => {
+                    if json_output {
+                        println!("{}", format_links_json(&entries));
+                    } else {
+                        print!("{}", format_links_human(&entries, LinkDirection::Outgoing));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => report_err("links", e),
+            }
+        }
+        Command::Backlinks {
+            target,
+            source,
+            r#type,
+            history,
+        } => {
+            let args = LinksRunArgs {
+                target,
+                source,
+                edge_type: r#type,
+                history,
+                direction: LinkDirection::Incoming,
+            };
+            match run_links(&cwd, args) {
+                Ok(entries) => {
+                    if json_output {
+                        println!("{}", format_links_json(&entries));
+                    } else {
+                        print!("{}", format_links_human(&entries, LinkDirection::Incoming));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => report_err("backlinks", e),
+            }
+        }
+        Command::Check {} => match run_check(&cwd) {
+            Ok(report) => {
+                if json_output {
+                    println!("{}", format_check_json(&report));
+                } else {
+                    print!("{}", format_check_human(&report));
+                }
+                if report.has_errors() {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => report_err("check", e),
+        },
         Command::Clone { .. } => unreachable!("Clone is dispatched before repo-root resolution"),
     }
 }
