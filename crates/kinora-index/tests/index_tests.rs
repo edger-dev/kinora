@@ -14,8 +14,8 @@ use kinora::root::{RootEntry, RootKinograph};
 use kinora::roots::append_root_version;
 use kinora::store::ContentStore;
 use kinora_index::{
-    Diagnostic, Direction, EdgeSource, EdgeTarget, Index, IndexOptions, KeyType, LatestOne, Pred,
-    PredScope, PredValue, ScalarType, StoreFingerprint, Walk, WalkEdge, WalkStop,
+    Diagnostic, Direction, EdgeScope, EdgeSource, EdgeTarget, Index, IndexOptions, KeyType,
+    LatestOne, Pred, PredScope, PredValue, ScalarType, StoreFingerprint, Walk, WalkEdge, WalkStop,
 };
 use tempfile::TempDir;
 
@@ -324,11 +324,10 @@ fn edges_metadata_kinograph_parent_lazy_content_and_dangling() {
 
     let opts = IndexOptions::default()
         .with_key_type("kudo::supports", KeyType::List(ScalarType::Ref));
-    let mut idx = Index::load(&root, opts).unwrap();
+    let idx = Index::load(&root, opts).unwrap();
 
-    // Content refs NOT loaded by default
+    // Content refs NOT loaded eagerly at load time
     assert!(!idx.content_refs_loaded());
-    assert!(idx.edges_from(&src_v1.id, Some(EdgeSource::Content), None).is_empty());
 
     // Parent edge targets Version(src_v1.hash)
     let parent_edges = idx.edges_from(&src_v1.id, Some(EdgeSource::Parent), Some("parent"));
@@ -336,11 +335,19 @@ fn edges_metadata_kinograph_parent_lazy_content_and_dangling() {
     assert_eq!(parent_edges[0].from_version, src_v2.hash);
     assert_eq!(parent_edges[0].target, EdgeTarget::Version(src_v1.hash.clone()));
 
-    // Metadata edges from ALL events (v1 had `links`, both v1 and v2 had `kudo::supports`)
-    let spec_edges = idx.edges_from(&src_v1.id, Some(EdgeSource::Metadata), Some("spec"));
+    // Default edges_from is tip-only: v1's `links` are NOT returned by default,
+    // but ARE returned with EdgeScope::All!
+    assert!(
+        idx.edges_from(&src_v1.id, Some(EdgeSource::Metadata), Some("spec"))
+            .is_empty(),
+        "default edges_from must be tip-only"
+    );
+    let spec_edges =
+        idx.edges_from_with_scope(&src_v1.id, Some(EdgeSource::Metadata), Some("spec"), EdgeScope::All);
     assert_eq!(spec_edges.len(), 1);
     assert_eq!(spec_edges[0].target, EdgeTarget::Identity(target.id.clone()));
-    let dangling_links = idx.edges_from(&src_v1.id, Some(EdgeSource::Metadata), Some("ref"));
+    let dangling_links =
+        idx.edges_from_with_scope(&src_v1.id, Some(EdgeSource::Metadata), Some("ref"), EdgeScope::All);
     assert_eq!(dangling_links.len(), 1);
     assert_eq!(dangling_links[0].target, EdgeTarget::Unresolved(dangling_id.clone()));
     // Reserved link type `parent:` in `links` produced diagnostic
@@ -352,11 +359,17 @@ fn edges_metadata_kinograph_parent_lazy_content_and_dangling() {
     assert!(kg_edges.iter().any(|e| e.target == EdgeTarget::Identity(target.id.clone()) && e.to_version.as_deref() == Some(target.hash.as_str())));
     assert!(kg_edges.iter().any(|e| e.target == EdgeTarget::Unresolved(dangling_id.clone())));
 
-    // Reverse lookup works for Unresolved targets too
-    assert_eq!(idx.edges_to(&dangling_id, None, None).len(), 2);
+    // Reverse lookup works for Unresolved targets too (1 tip kinograph edge; 2 with EdgeScope::All)
+    assert_eq!(
+        idx.edges_to(&dangling_id, Some(EdgeSource::Kinograph), None).len(),
+        1
+    );
+    assert_eq!(
+        idx.edges_to_with_scope(&dangling_id, None, None, EdgeScope::All).len(),
+        2
+    );
 
-    // Lazy content refs load tip-only `kino://` edges (v2 has target.id, NOT v1's dangling_id)
-    idx.ensure_content_refs().unwrap();
+    // Querying EdgeSource::Content (or source=None above) lazily loaded tip-only `kino://` edges via OnceLock!
     assert!(idx.content_refs_loaded());
     let content_edges = idx.edges_from(&src_v1.id, Some(EdgeSource::Content), Some("ref"));
     assert_eq!(content_edges.len(), 1);
@@ -517,6 +530,7 @@ fn filtered_recursive_walk_case_map_worked_example() {
         ],
         node_where: Some(Pred::eq("kudo::case", c.as_str())),
         scope: PredScope::Tip,
+        edge_scope: EdgeScope::Tip,
         stop: WalkStop::max_depth(16),
     });
     let ids = res.ids();
@@ -603,15 +617,25 @@ fn disputed_root_entries_and_missing_versions_are_non_fatal() {
     assert!(idx.contains_id(&ok_kino.id));
 
     // Now delete the genesis root blob from store -> MissingVersions on `main`,
-    // but `other` still loads cleanly and `main` is marked incomplete!
+    // but `other` still loads cleanly, `main` falls back to the union of its
+    // readable heads (so `b1` does NOT vanish and its fork is NOT hidden), and
+    // restoring the genesis blob flips `is_fresh()` to `false`!
     let genesis_path = find_blob_path(&root, &genesis_hash).unwrap();
-    fs::remove_file(genesis_path).unwrap();
+    let saved_genesis = fs::read(&genesis_path).unwrap();
+    fs::remove_file(&genesis_path).unwrap();
 
     let idx_missing = Index::load(&root, IndexOptions::default()).unwrap();
     assert!(idx_missing.is_incomplete());
     assert!(idx_missing.root_metadata().incomplete_roots.contains("main"));
     assert!(idx_missing.diagnostics().iter().any(|d| matches!(d, Diagnostic::MissingRootVersions { root, .. } if root == "main")));
     assert!(idx_missing.contains_id(&ok_kino.id), "other healthy roots must still load");
+    assert!(idx_missing.contains_id(b1.as_hex()), "kino held only by incomplete root must not vanish");
+    assert_eq!(idx_missing.tips(b1.as_hex()).len(), 2, "fork in incomplete root must not be hidden");
+    assert!(idx_missing.is_fresh().unwrap());
+
+    // Restore the missing genesis blob -> is_fresh() must flip to false!
+    fs::write(&genesis_path, saved_genesis).unwrap();
+    assert!(!idx_missing.is_fresh().unwrap(), "restoring MissingVersions blob must flip is_fresh to false");
 }
 
 #[test]
@@ -657,4 +681,497 @@ fn fingerprint_tracks_staged_streams_legacy_aside_conflict_and_missing_blobs() {
     assert!(!idx.is_fresh().unwrap(), "restored missing blob must invalidate index");
     assert!(idx.refresh_if_stale().unwrap());
     assert!(!idx.is_incomplete());
+}
+
+#[test]
+fn supersedes_foreign_subject_cycle_and_dropped_in_newer_version() {
+    let (_tmp, root) = setup_store();
+    let subj_a = put_kino(&root, "markdown", b"# Subject A", "2026-12-14T10:00:00Z", meta(&[]), None, vec![]);
+    let subj_b = put_kino(&root, "markdown", b"# Subject B", "2026-12-14T10:00:01Z", meta(&[]), None, vec![]);
+
+    // 1. Foreign-subject supersedes: a record for subj_b tries to supersede subj_a's record.
+    let rec_a = put_kino(
+        &root,
+        "text",
+        format!("status subj={} v=1", subj_a.id).as_bytes(),
+        "2026-12-14T10:01:00Z",
+        meta(&[("kudo::kind", "status"), ("kudo::subject", &subj_a.id)]),
+        None,
+        vec![],
+    );
+    let _foreign = put_kino(
+        &root,
+        "text",
+        format!("status subj={} foreign supersedes={}", subj_b.id, rec_a.id).as_bytes(),
+        "2026-12-14T10:02:00Z",
+        meta(&[
+            ("kudo::kind", "status"),
+            ("kudo::subject", &subj_b.id),
+            ("supersedes", &format!("({})", rec_a.id)),
+        ]),
+        None,
+        vec![],
+    );
+
+    // 2. Supersedes dropped in a newer version: rec_a2 v1 supersedes rec_a,
+    //    then rec_a2 v2 drops `supersedes` -> rec_a is NOT superseded.
+    let rec_a2_v1 = put_kino(
+        &root,
+        "text",
+        format!("status subj={} a2 v1", subj_a.id).as_bytes(),
+        "2026-12-14T10:03:00Z",
+        meta(&[
+            ("kudo::kind", "status"),
+            ("kudo::subject", &subj_a.id),
+            ("supersedes", &format!("({})", rec_a.id)),
+        ]),
+        None,
+        vec![],
+    );
+    let _rec_a2_v2 = put_kino(
+        &root,
+        "text",
+        format!("status subj={} a2 v2 no supersedes", subj_a.id).as_bytes(),
+        "2026-12-14T10:04:00Z",
+        meta(&[("kudo::kind", "status"), ("kudo::subject", &subj_a.id)]),
+        Some(rec_a2_v1.id.clone()),
+        vec![rec_a2_v1.hash.clone()],
+    );
+
+    let opts = IndexOptions::default()
+        .with_key_type("kudo::subject", KeyType::Scalar(ScalarType::Ref));
+    let idx = Index::load(&root, opts.clone()).unwrap();
+    let pred = Pred::eq("kudo::kind", "status");
+
+    // Both rec_a and rec_a2 are unsuperseded -> Contested([rec_a, rec_a2])
+    match idx.latest_one("kudo::subject", &subj_a.id, Some(&pred)) {
+        LatestOne::Contested(ids) => {
+            assert_eq!(ids.len(), 2);
+            assert!(ids.contains(&rec_a.id));
+            assert!(ids.contains(&rec_a2_v1.id));
+        }
+        other => panic!("expected Contested (foreign + dropped supersedes must not suppress rec_a), got {other:?}"),
+    }
+    assert!(
+        idx.diagnostics()
+            .iter()
+            .any(|d| matches!(d, Diagnostic::ForeignSupersedes { target_id, .. } if target_id == &rec_a.id)),
+        "foreign-subject supersedes must emit diagnostic"
+    );
+
+    // 3. Supersedes cycle: c1 <-> c2 on subj_c -> Contested([c1, c2]) + SupersedesCycle diagnostic!
+    let subj_c = put_kino(&root, "markdown", b"# Subject C", "2026-12-14T10:05:00Z", meta(&[]), None, vec![]);
+    let body_c1 = format!("status subj={} cyc1", subj_c.id);
+    let body_c2 = format!("status subj={} cyc2", subj_c.id);
+    let id_c1 = Hash::of_content(body_c1.as_bytes()).as_hex().to_owned();
+    let id_c2 = Hash::of_content(body_c2.as_bytes()).as_hex().to_owned();
+    put_kino(
+        &root,
+        "text",
+        body_c1.as_bytes(),
+        "2026-12-14T10:06:00Z",
+        meta(&[
+            ("kudo::kind", "status"),
+            ("kudo::subject", &subj_c.id),
+            ("supersedes", &format!("({id_c2})")),
+        ]),
+        None,
+        vec![],
+    );
+    put_kino(
+        &root,
+        "text",
+        body_c2.as_bytes(),
+        "2026-12-14T10:06:01Z",
+        meta(&[
+            ("kudo::kind", "status"),
+            ("kudo::subject", &subj_c.id),
+            ("supersedes", &format!("({id_c1})")),
+        ]),
+        None,
+        vec![],
+    );
+
+    let idx2 = Index::load(&root, opts).unwrap();
+    match idx2.latest_one("kudo::subject", &subj_c.id, Some(&pred)) {
+        LatestOne::Contested(ids) => {
+            assert_eq!(ids.len(), 2);
+            assert!(ids.contains(&id_c1));
+            assert!(ids.contains(&id_c2));
+        }
+        other => panic!("cycle must surface as Contested rather than None, got {other:?}"),
+    }
+    assert!(
+        idx2.diagnostics()
+            .iter()
+            .any(|d| matches!(d, Diagnostic::SupersedesCycle { subject, .. } if subject == &subj_c.id)),
+        "supersedes cycle must emit diagnostic"
+    );
+}
+
+#[test]
+fn walk_parent_edges_incoming_only_stop_at_and_never_enqueues_unresolved() {
+    let (_tmp, root) = setup_store();
+    let missing_id = "cc".repeat(32);
+
+    let a = put_kino(&root, "markdown", b"A", "2026-12-14T10:00:00Z", meta(&[("kudo::tag", "root")]), None, vec![]);
+    let b = put_kino(
+        &root,
+        "markdown",
+        b"B",
+        "2026-12-14T10:01:00Z",
+        meta(&[
+            ("kudo::tag", "mid"),
+            ("kudo::link", &format!("({} {})", a.id, missing_id)),
+        ]),
+        None,
+        vec![],
+    );
+    let c = put_kino(
+        &root,
+        "markdown",
+        b"C",
+        "2026-12-14T10:02:00Z",
+        meta(&[("kudo::tag", "leaf"), ("kudo::link", &format!("({})", b.id))]),
+        None,
+        vec![],
+    );
+    // Versioned kino with parent edge
+    let v2 = put_kino(
+        &root,
+        "markdown",
+        b"A v2",
+        "2026-12-14T10:03:00Z",
+        meta(&[("kudo::tag", "root")]),
+        Some(a.id.clone()),
+        vec![a.hash.clone()],
+    );
+
+    let opts = IndexOptions::default()
+        .with_key_type("kudo::link", KeyType::List(ScalarType::Ref));
+    let idx = Index::load(&root, opts).unwrap();
+
+    // Outgoing from B never enqueues Unresolved(missing_id)
+    let out_walk = idx.walk(&Walk {
+        seeds: vec![b.id.clone()],
+        edges: vec![WalkEdge::new(EdgeSource::Metadata, "kudo::link", Direction::Outgoing)],
+        node_where: None,
+        scope: PredScope::Tip,
+        edge_scope: EdgeScope::Tip,
+        stop: WalkStop::max_depth(4),
+    });
+    assert_eq!(out_walk.ids().len(), 2);
+    assert!(out_walk.ids().contains(&b.id.as_str()));
+    assert!(out_walk.ids().contains(&a.id.as_str()));
+    assert!(!out_walk.ids().contains(&missing_id.as_str()));
+
+    // Incoming-only walk from A reaches B and C
+    let in_walk = idx.walk(&Walk {
+        seeds: vec![a.id.clone()],
+        edges: vec![WalkEdge::new(EdgeSource::Metadata, "kudo::link", Direction::Incoming)],
+        node_where: None,
+        scope: PredScope::Tip,
+        edge_scope: EdgeScope::Tip,
+        stop: WalkStop::max_depth(4),
+    });
+    assert_eq!(in_walk.ids().len(), 3);
+
+    // stop_at: starting from A incoming, stop at `mid` -> includes A and B, does NOT expand to C
+    let stopped = idx.walk(&Walk {
+        seeds: vec![a.id.clone()],
+        edges: vec![WalkEdge::new(EdgeSource::Metadata, "kudo::link", Direction::Incoming)],
+        node_where: None,
+        scope: PredScope::Tip,
+        edge_scope: EdgeScope::Tip,
+        stop: WalkStop::unbounded().with_stop_at(Pred::eq("kudo::tag", "mid")),
+    });
+    assert_eq!(stopped.ids().len(), 2);
+    assert!(stopped.ids().contains(&a.id.as_str()));
+    assert!(stopped.ids().contains(&b.id.as_str()));
+    assert!(!stopped.ids().contains(&c.id.as_str()));
+
+    // Walk over Parent edges maps Version target back to owning identity
+    let parent_walk = idx.walk(&Walk {
+        seeds: vec![v2.id.clone()],
+        edges: vec![WalkEdge::new(EdgeSource::Parent, "parent", Direction::Outgoing)],
+        node_where: None,
+        scope: PredScope::Tip,
+        edge_scope: EdgeScope::Tip,
+        stop: WalkStop::max_depth(4),
+    });
+    assert_eq!(parent_walk.ids(), vec![a.id.as_str()]);
+
+    // Separate in_edges_id vs in_edges_version (even though a.id == a.hash!)
+    let id_in = idx.edges_to(&a.id, Some(EdgeSource::Metadata), Some("kudo::link"));
+    assert_eq!(id_in.len(), 1);
+    let ver_in = idx.edges_to(&a.hash, Some(EdgeSource::Parent), Some("parent"));
+    assert_eq!(ver_in.len(), 1);
+    assert_eq!(ver_in[0].from_version, v2.hash);
+}
+
+#[test]
+fn three_valued_not_never_matches_parse_fallback() {
+    let (_tmp, root) = setup_store();
+    let good = put_kino(
+        &root,
+        "markdown",
+        b"good",
+        "2026-12-14T10:00:00Z",
+        meta(&[("kudo::priority", "5")]),
+        None,
+        vec![],
+    );
+    let _bad = put_kino(
+        &root,
+        "markdown",
+        b"bad",
+        "2026-12-14T10:01:00Z",
+        meta(&[("kudo::priority", "not-a-number")]),
+        None,
+        vec![],
+    );
+
+    let opts = IndexOptions::default()
+        .with_key_type("kudo::priority", KeyType::Scalar(ScalarType::Int));
+    let idx = Index::load(&root, opts).unwrap();
+
+    // `not(eq(priority, 10))` matches `good` (5 != 10 -> not(False) = True),
+    // and does NOT match `bad` (ParseFallback -> not(Unknown) = Unknown -> false).
+    let res = idx.query(&Pred::not(Pred::eq("kudo::priority", 10i64)), PredScope::Tip);
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].id, good.id);
+}
+
+#[test]
+fn time_eq_range_non_utc_undeclared_lex_and_open_lower_bound() {
+    let (_tmp, root) = setup_store();
+    let utc_ev = put_kino(
+        &root,
+        "markdown",
+        b"utc",
+        "2026-12-14T10:00:00Z",
+        meta(&[
+            ("kudo::due", "2026-12-14T10:00:00Z"),
+            ("kudo::raw_ts", "2026-12-14T10:00:00Z"),
+        ]),
+        None,
+        vec![],
+    );
+    let offset_ev = put_kino(
+        &root,
+        "markdown",
+        b"offset",
+        "2026-12-14T10:01:00Z",
+        meta(&[
+            // Same instant as 2026-12-14T10:00:00Z, written with +09:00 offset
+            ("kudo::due", "2026-12-14T19:00:00+09:00"),
+            ("kudo::raw_ts", "2026-12-15T00:00:00Z"),
+        ]),
+        None,
+        vec![],
+    );
+
+    let opts = IndexOptions::default()
+        .with_key_type("kudo::due", KeyType::Scalar(ScalarType::Time));
+    let idx = Index::load(&root, opts).unwrap();
+
+    // Non-UTC offset accepted with diagnostic
+    assert!(
+        idx.diagnostics()
+            .iter()
+            .any(|d| matches!(d, Diagnostic::NonUtcTime { key, .. } if key == "kudo::due")),
+        "non-UTC offset must emit NonUtcTime diagnostic"
+    );
+
+    // Time eq compares parsed instants: both utc_ev and offset_ev match!
+    let eq_res = idx.query(
+        &Pred::eq("kudo::due", PredValue::Time("2026-12-14T10:00:00Z".into())),
+        PredScope::Tip,
+    );
+    assert_eq!(eq_res.len(), 2);
+
+    // Open lower bound: range(None, Some(hi))
+    let open_lo = idx.query(
+        &Pred::range(
+            "kudo::due",
+            None,
+            Some(PredValue::Time("2026-12-14T10:00:01Z".into())),
+        ),
+        PredScope::Tip,
+    );
+    assert_eq!(open_lo.len(), 2);
+
+    // Undeclared key (`kudo::raw_ts`) with Time operand compares lexicographically
+    let lex_eq = idx.query(
+        &Pred::eq("kudo::raw_ts", PredValue::Time("2026-12-14T10:00:00Z".into())),
+        PredScope::Tip,
+    );
+    assert_eq!(lex_eq.len(), 1);
+    assert_eq!(lex_eq[0].id, utc_ev.id);
+
+    let lex_range = idx.query(
+        &Pred::range(
+            "kudo::raw_ts",
+            None,
+            Some(PredValue::Time("2026-12-15T00:00:00Z".into())),
+        ),
+        PredScope::Tip,
+    );
+    assert_eq!(lex_range.len(), 1);
+    assert_eq!(lex_range[0].id, utc_ev.id);
+    let _ = offset_ev;
+}
+
+#[test]
+fn empty_ref_key_means_absent_with_no_diagnostic() {
+    let (_tmp, root) = setup_store();
+    let ev = put_kino(
+        &root,
+        "text",
+        b"trace line",
+        "2026-12-14T10:00:00Z",
+        meta(&[("kudo::kind", "trace"), ("kudo::claim", "")]),
+        None,
+        vec![],
+    );
+    let opts = IndexOptions::default()
+        .with_key_type("kudo::claim", KeyType::Scalar(ScalarType::Ref));
+    let idx = Index::load(&root, opts).unwrap();
+
+    assert!(
+        idx.diagnostics().is_empty(),
+        "empty ref key must not emit ParseFallback: {:?}",
+        idx.diagnostics()
+    );
+    assert!(idx.edges_from(&ev.id, Some(EdgeSource::Metadata), Some("kudo::claim")).is_empty());
+    assert!(idx.query(&Pred::has("kudo::claim"), PredScope::Tip).is_empty());
+}
+
+#[test]
+fn ref_prefix_rejected_in_links_and_pinned_kinograph_unresolved() {
+    let (_tmp, root) = setup_store();
+    let target = put_kino(&root, "markdown", b"target", "2026-12-14T10:00:00Z", meta(&[]), None, vec![]);
+    let missing_id = "dd".repeat(32);
+    let missing_pin = "ee".repeat(32);
+
+    let _bad_link = put_kino(
+        &root,
+        "markdown",
+        b"bad link",
+        "2026-12-14T10:01:00Z",
+        meta(&[("links", &format!("(ref:{})", target.id))]),
+        None,
+        vec![],
+    );
+    let kg = put_kino(
+        &root,
+        "kinograph",
+        format!("{{id {missing_id}, pin {missing_pin}}}\n").as_bytes(),
+        "2026-12-14T10:02:00Z",
+        meta(&[]),
+        None,
+        vec![],
+    );
+
+    let idx = Index::load(&root, IndexOptions::default()).unwrap();
+    assert!(
+        idx.diagnostics()
+            .iter()
+            .any(|d| matches!(d, Diagnostic::ReservedLinkType { edge_type, .. } if edge_type == "ref")),
+        "explicit `ref:` prefix in links must be rejected"
+    );
+    let kg_edges = idx.edges_from(&kg.id, Some(EdgeSource::Kinograph), Some("entry"));
+    assert_eq!(kg_edges.len(), 1);
+    assert_eq!(kg_edges[0].target, EdgeTarget::Unresolved(missing_id));
+    assert_eq!(kg_edges[0].to_version.as_deref(), Some(missing_pin.as_str()));
+}
+
+#[test]
+fn staged_vs_root_precedence_and_parent_union_across_roots() {
+    let (_tmp, root) = setup_store();
+    let store = ContentStore::new(&root);
+
+    // 1. Staged event wins over root entry for the same (id, version).
+    let staged = put_kino(
+        &root,
+        "markdown",
+        b"shared body",
+        "2026-12-14T10:00:00Z",
+        meta(&[("name", "staged-name")]),
+        None,
+        vec![],
+    );
+    let kg_root = RootKinograph::new_genesis(
+        vec![RootEntry::new(
+            &staged.id,
+            &staged.hash,
+            "markdown",
+            meta(&[("name", "root-name")]),
+            "2026-12-14T09:00:00Z",
+        )],
+        "2026-12-14T09:00:00Z".into(),
+        "t".into(),
+        "test".into(),
+    )
+    .unwrap();
+    let kg_bytes = kg_root.to_styxl().unwrap().into_bytes();
+    store.write("root", &kg_bytes).unwrap();
+    append_root_version(&root, "r1", &kg_bytes).unwrap();
+
+    // 2. Parent union across two roots for a committed-only (id, version).
+    let b1 = store.write("markdown", b"union-v1").unwrap();
+    let b2 = store.write("markdown", b"union-v2").unwrap();
+    let b3 = store.write("markdown", b"union-v3").unwrap();
+    let e_r2 = RootEntry::new(b1.as_hex(), b3.as_hex(), "markdown", meta(&[]), "2026-12-14T10:01:00Z")
+        .with_parents(vec![b1.as_hex().to_owned()]);
+    let e_r3 = RootEntry::new(b1.as_hex(), b3.as_hex(), "markdown", meta(&[]), "2026-12-14T10:01:00Z")
+        .with_parents(vec![b2.as_hex().to_owned()]);
+    for (rname, entry) in [("r2", e_r2), ("r3", e_r3)] {
+        let kg = RootKinograph::new_genesis(vec![entry], "2026-12-14T10:01:00Z".into(), "t".into(), "test".into()).unwrap();
+        let bytes = kg.to_styxl().unwrap().into_bytes();
+        store.write("root", &bytes).unwrap();
+        append_root_version(&root, rname, &bytes).unwrap();
+    }
+
+    let idx = Index::load(&root, IndexOptions::default()).unwrap();
+    let evs = idx.version(&staged.id, &staged.hash);
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].metadata.get("name").map(String::as_str), Some("staged-name"));
+
+    let merged = idx.version(b1.as_hex(), b3.as_hex());
+    assert_eq!(merged.len(), 1);
+    assert!(merged[0].parents.contains(&b1.as_hex().to_owned()));
+    assert!(merged[0].parents.contains(&b2.as_hex().to_owned()));
+}
+
+#[test]
+fn loading_from_legacy_pointer_aside_and_conflict_copy() {
+    let (_tmp, root) = setup_store();
+    let store = ContentStore::new(&root);
+    fs::create_dir_all(roots_dir(&root)).unwrap();
+
+    let mut ids = Vec::new();
+    for (fname, body) in [
+        ("leg", b"from-legacy" as &[u8]),
+        (".asi.legacy", b"from-aside"),
+        ("conf~theirs", b"from-conflict"),
+    ] {
+        let h = store.write("markdown", body).unwrap();
+        ids.push(h.as_hex().to_owned());
+        let kg = RootKinograph::new_genesis(
+            vec![RootEntry::new(h.as_hex(), h.as_hex(), "markdown", meta(&[]), "2026-12-14T10:00:00Z")],
+            "2026-12-14T10:00:00Z".into(),
+            "t".into(),
+            "test".into(),
+        )
+        .unwrap();
+        let bytes = kg.to_styxl().unwrap().into_bytes();
+        let kg_hash = store.write("root", &bytes).unwrap();
+        fs::write(roots_dir(&root).join(fname), kg_hash.as_hex()).unwrap();
+    }
+
+    let idx = Index::load(&root, IndexOptions::default()).unwrap();
+    for id in &ids {
+        assert!(idx.contains_id(id), "missing kino {id} from legacy/aside/conflict root");
+    }
 }
