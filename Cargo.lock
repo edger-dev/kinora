@@ -2531,6 +2531,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kinora-index"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "jiff",
+ "kinora",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "kinora-remote"
 version = "0.0.1"
 dependencies = [
