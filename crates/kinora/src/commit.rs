@@ -35,7 +35,9 @@ use crate::kino::{store_kino, StoreKinoError, StoreKinoParams};
 use crate::kinograph::{Kinograph, KinographError};
 use crate::ledger::{Ledger, LedgerError};
 use crate::paths::{config_path, staged_event_path};
-use crate::roots::{append_root_version, fold_heads, root_heads, RootHistory, RootsError};
+use crate::roots::{
+    append_root_version, fold_heads, migrate_root, root_heads, RootHistory, RootsError,
+};
 use crate::root::{RootEntry, RootError, RootKinograph};
 use crate::store::{ContentStore, StoreError};
 
@@ -911,6 +913,9 @@ fn commit_root_with_refs(
         };
 
     let result = if entries_unchanged {
+        // Migrate any lingering legacy pointer file into a root stream even
+        // when no new root version is needed.
+        migrate_root(kinora_root, root_name)?;
         CommitResult {
             root_name: root_name.to_owned(),
             new_version: None,

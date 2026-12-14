@@ -182,10 +182,12 @@ pub enum Command {
     /// Commit every root declared in `.kinora/config.styx` into a new
     /// `kind: root` kinograph version. Reads every event under
     /// `.kinora/staged/`, picks the head per identity per root, and stores
-    /// a canonical root blob per root, updating the pointer at
-    /// `.kinora/roots/<name>`. Per-root errors don't short-circuit
-    /// sibling roots — clean roots still advance. Exit is non-zero iff
-    /// any root errored.
+    /// a canonical root blob per root, appending it to the root's stream
+    /// under `.kinora/roots/<name>/`. Also migrates any lingering legacy
+    /// pointer file at `.kinora/roots/<name>` into a stream even when the
+    /// root has no new entries to promote (no-op commit). Per-root errors
+    /// don't short-circuit sibling roots — clean roots still advance. Exit
+    /// is non-zero iff any root errored.
     Commit {
         /// Override author (defaults to `user.name` from git config).
         #[facet(args::named, default)]
