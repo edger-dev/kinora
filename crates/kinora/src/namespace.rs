@@ -9,6 +9,7 @@ pub const RESERVED_METADATA_KEYS: &[&str] = &[
     "draft",
     "tags",
     "links",
+    "supersedes",
     "entry_notes",
     // `inline=true` marks a kino as composable-only: resolvable and
     // inlinable as a kinograph member, but never routed to its own
