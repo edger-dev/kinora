@@ -15,7 +15,7 @@ use kinora::root::{RootEntry, RootKinograph};
 use kinora::roots::append_root_version;
 use kinora::store::ContentStore;
 use kinora_index::{
-    Direction, EdgeSource, Index, IndexOptions, KeyType, Pred, PredScope, ScalarType,
+    Direction, EdgeScope, EdgeSource, Index, IndexOptions, KeyType, Pred, PredScope, ScalarType,
     StoreFingerprint, Walk, WalkEdge, WalkStop,
 };
 use tempfile::TempDir;
@@ -205,6 +205,7 @@ fn bench_store(label: &str, kinora_dir: &Path, with_content_refs: bool) {
         ],
         node_where: None,
         scope: PredScope::Tip,
+        edge_scope: EdgeScope::Tip,
         stop: WalkStop::max_depth(4),
     };
     let (q5_us, q5_r) = bench_us(iters, || idx.walk(&walk));

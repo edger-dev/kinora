@@ -1,5 +1,5 @@
 use crate::pred::{Pred, PredMatch, PredScope};
-use crate::types::{EdgeSource, KinoId};
+use crate::types::{EdgeScope, EdgeSource, KinoId};
 
 /// Direction to traverse an edge during a recursive walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,8 @@ pub struct Walk {
     pub node_where: Option<Pred>,
     /// Predicate scope for `node_where` and `stop.stop_at` (defaults to `Tip`).
     pub scope: PredScope,
+    /// Which source versions contribute edges (defaults to `EdgeScope::Tip`).
+    pub edge_scope: EdgeScope,
     pub stop: WalkStop,
 }
 

@@ -40,23 +40,30 @@ pub struct LinkItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedValue {
     String(String),
-    Time(String),
+    /// Parsed RFC 3339 timestamp: raw string preserved alongside UTC instant
+    /// in nanoseconds since Unix epoch for instant equality and range ordering.
+    Time {
+        raw: String,
+        nanos: i128,
+        canonical: String,
+    },
     Int(i64),
     Bool(bool),
     Ref(KinoId),
     List(Vec<TypedValue>),
     Links(Vec<LinkItem>),
-    /// Value failed to parse into its declared type; preserved as raw string
-    /// and never matches typed comparisons.
+    /// Value failed to parse into its declared type; preserved as raw string.
+    /// Typed comparisons evaluate to `Unknown` under three-valued logic so
+    /// neither the predicate nor `not(pred)` matches fallback values.
     ParseFallback(String),
 }
 
 /// Configuration for building an index.
 #[derive(Debug, Clone, Default)]
 pub struct IndexOptions {
-    /// Extract `kino://<64hex>` content edges from tip markdown blobs at load
-    /// time. Default `false` (lazy/opt-in so consumers like `kudo-context`
-    /// never touch content blobs during load).
+    /// Preload `kino://<64hex>` content edges from tip markdown blobs at load
+    /// time. Default `false` (content edges are computed lazily on first
+    /// content-edge query via `OnceLock`, or eagerly via `ensure_content_refs`).
     pub index_content_refs: bool,
     /// Programmatic key-type declarations for extension namespaces (Phase 1).
     /// Reserved bare keys are fixed in code and cannot be overridden.
@@ -87,7 +94,7 @@ pub struct IndexedEvent {
     pub author: String,
     pub provenance: String,
     pub metadata: BTreeMap<String, String>,
-    /// True iff `parents` is empty.
+    /// True iff `id == version && parents.is_empty()` (matches `Event::is_birth`).
     pub is_birth: bool,
     /// True iff no other event of the same identity lists `version` in `parents`.
     pub is_tip: bool,
@@ -100,6 +107,16 @@ pub enum EdgeSource {
     Kinograph,
     Metadata,
     Parent,
+}
+
+/// Which source versions contribute edges in `edges_from`, `edges_to`, and `walk`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EdgeScope {
+    /// Only edges whose `from_version` is a tip of `from_id` (default).
+    #[default]
+    Tip,
+    /// Include edges from historical (non-tip) versions as well.
+    All,
 }
 
 /// Target of a normalized graph edge.
@@ -130,6 +147,8 @@ impl EdgeTarget {
 pub struct Edge {
     pub from_id: KinoId,
     pub from_version: VersionHash,
+    /// True iff `from_version` is an unsuperseded tip of `from_id`.
+    pub from_is_tip: bool,
     pub edge_type: String,
     pub target: EdgeTarget,
     /// Set for pinned kinograph entries.
@@ -145,7 +164,7 @@ pub enum LatestOne {
     Contested(Vec<KinoId>),
 }
 
-/// Non-fatal diagnostics collected during index load.
+/// Non-fatal diagnostics collected during index load or query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Diagnostic {
     MissingRootVersions {
@@ -161,6 +180,11 @@ pub enum Diagnostic {
         key: String,
         raw: String,
         reason: String,
+    },
+    NonUtcTime {
+        event_hash: EventHash,
+        key: String,
+        raw: String,
     },
     LegacyCsvList {
         event_hash: EventHash,
@@ -181,6 +205,15 @@ pub enum Diagnostic {
         version: VersionHash,
         reason: String,
     },
+    ForeignSupersedes {
+        from_id: KinoId,
+        target_id: KinoId,
+        subject: KinoId,
+    },
+    SupersedesCycle {
+        subject: KinoId,
+        members: Vec<KinoId>,
+    },
 }
 
 /// Summary of root-level ownership and disputes captured at load time.
@@ -190,7 +223,8 @@ pub struct RootMetadata {
     pub owners: BTreeMap<KinoId, BTreeSet<String>>,
     /// `(root_name, kino_id) -> disputed version hashes` from `fold_heads`.
     pub disputed: BTreeMap<(String, KinoId), Vec<VersionHash>>,
-    /// Roots that could not be folded due to `RootsError::MissingVersions`.
+    /// Roots that could not be folded due to `RootsError::MissingVersions`
+    /// (entries were still unioned from readable heads, disputes unknown).
     pub incomplete_roots: BTreeSet<String>,
 }
 

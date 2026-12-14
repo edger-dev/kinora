@@ -29,8 +29,15 @@ pub fn is_hex_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Check whether an RFC 3339 timestamp string uses a UTC designator (`Z`/`z` or `+00:00`/`-00:00`).
+fn is_utc_rfc3339(s: &str) -> bool {
+    s.ends_with('Z')
+        || s.ends_with('z')
+        || s.ends_with("+00:00")
+        || s.ends_with("-00:00")
+}
+
 /// Parse a styx sequence `(item1 item2 "quoted item")` into raw item strings.
-/// Returns `Ok(items)` if `raw` is a valid parenthesized styx sequence.
 pub fn parse_styx_sequence(raw: &str) -> Result<Vec<String>, String> {
     let trimmed = raw.trim();
     let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
@@ -92,30 +99,40 @@ pub fn parse_styx_sequence(raw: &str) -> Result<Vec<String>, String> {
 }
 
 /// Parse a single scalar value into `TypedValue`.
-pub fn parse_scalar(ty: ScalarType, raw: &str) -> Result<TypedValue, String> {
+/// For `ScalarType::Time`, non-UTC RFC 3339 offsets are accepted and flagged via
+/// `non_utc = true` so callers can emit `Diagnostic::NonUtcTime`.
+pub fn parse_scalar(ty: ScalarType, raw: &str) -> Result<(TypedValue, bool), String> {
     match ty {
-        ScalarType::String => Ok(TypedValue::String(raw.to_owned())),
+        ScalarType::String => Ok((TypedValue::String(raw.to_owned()), false)),
         ScalarType::Int => raw
             .trim()
             .parse::<i64>()
-            .map(TypedValue::Int)
+            .map(|n| (TypedValue::Int(n), false))
             .map_err(|e| format!("invalid int: {e}")),
         ScalarType::Bool => match raw.trim() {
-            "true" => Ok(TypedValue::Bool(true)),
-            "false" => Ok(TypedValue::Bool(false)),
+            "true" => Ok((TypedValue::Bool(true), false)),
+            "false" => Ok((TypedValue::Bool(false), false)),
             other => Err(format!("invalid bool `{other}` (expected `true` or `false`)")),
         },
         ScalarType::Time => {
             let trimmed = raw.trim();
-            trimmed
+            let ts = trimmed
                 .parse::<jiff::Timestamp>()
                 .map_err(|e| format!("invalid RFC 3339 timestamp: {e}"))?;
-            Ok(TypedValue::Time(trimmed.to_owned()))
+            let non_utc = !is_utc_rfc3339(trimmed);
+            Ok((
+                TypedValue::Time {
+                    raw: trimmed.to_owned(),
+                    nanos: ts.as_nanosecond(),
+                    canonical: ts.to_string(),
+                },
+                non_utc,
+            ))
         }
         ScalarType::Ref => {
             let trimmed = raw.trim();
             if is_hex_hash(trimmed) {
-                Ok(TypedValue::Ref(trimmed.to_owned()))
+                Ok((TypedValue::Ref(trimmed.to_owned()), false))
             } else {
                 Err(format!(
                     "invalid ref `{trimmed}` (expected 64-char lowercase hex id)"
@@ -126,17 +143,30 @@ pub fn parse_scalar(ty: ScalarType, raw: &str) -> Result<TypedValue, String> {
 }
 
 /// Parse a raw metadata value according to its `KeyType`, recording any
-/// non-fatal diagnostics (legacy CSV, parse fallback, reserved link types).
+/// non-fatal diagnostics (legacy CSV, parse fallback, non-UTC time, reserved link types).
+///
+/// Returns `None` when a `Ref`-typed key carries an empty string (treated as absent
+/// without emitting a `ParseFallback` diagnostic, e.g. `kudo::claim=""` in traces).
 pub fn parse_metadata_value(
     event_hash: &EventHash,
     key: &str,
     raw: &str,
     ty: KeyType,
     diagnostics: &mut Vec<Diagnostic>,
-) -> TypedValue {
+) -> Option<TypedValue> {
     match ty {
+        KeyType::Scalar(ScalarType::Ref) if raw.trim().is_empty() => None,
         KeyType::Scalar(st) => match parse_scalar(st, raw) {
-            Ok(v) => v,
+            Ok((v, non_utc)) => {
+                if non_utc {
+                    diagnostics.push(Diagnostic::NonUtcTime {
+                        event_hash: event_hash.clone(),
+                        key: key.to_owned(),
+                        raw: raw.to_owned(),
+                    });
+                }
+                Some(v)
+            }
             Err(reason) => {
                 diagnostics.push(Diagnostic::ParseFallback {
                     event_hash: event_hash.clone(),
@@ -144,11 +174,11 @@ pub fn parse_metadata_value(
                     raw: raw.to_owned(),
                     reason,
                 });
-                TypedValue::ParseFallback(raw.to_owned())
+                Some(TypedValue::ParseFallback(raw.to_owned()))
             }
         },
-        KeyType::List(elem_ty) => parse_list_value(event_hash, key, raw, elem_ty, diagnostics),
-        KeyType::Links => parse_links_value(event_hash, key, raw, diagnostics),
+        KeyType::List(elem_ty) => Some(parse_list_value(event_hash, key, raw, elem_ty, diagnostics)),
+        KeyType::Links => Some(parse_links_value(event_hash, key, raw, diagnostics)),
     }
 }
 
@@ -177,7 +207,6 @@ fn parse_list_value(
             }
         }
     } else {
-        // Legacy CSV fallback: report diagnostic and parse comma-separated items.
         diagnostics.push(Diagnostic::LegacyCsvList {
             event_hash: event_hash.clone(),
             key: key.to_owned(),
@@ -194,7 +223,16 @@ fn parse_list_value(
     let mut parsed = Vec::with_capacity(raw_items.len());
     for item in raw_items {
         match parse_scalar(elem_ty, &item) {
-            Ok(v) => parsed.push(v),
+            Ok((v, non_utc)) => {
+                if non_utc {
+                    diagnostics.push(Diagnostic::NonUtcTime {
+                        event_hash: event_hash.clone(),
+                        key: key.to_owned(),
+                        raw: item,
+                    });
+                }
+                parsed.push(v);
+            }
             Err(reason) => {
                 diagnostics.push(Diagnostic::ParseFallback {
                     event_hash: event_hash.clone(),

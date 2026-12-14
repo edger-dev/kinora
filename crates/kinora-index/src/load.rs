@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use kinora::event::Event;
@@ -17,15 +17,26 @@ use crate::types::{
     KinoId, RootMetadata, TypedValue, VersionHash,
 };
 
+/// Preloaded or lazily-computed content (`kino://`) edge state.
+#[derive(Debug, Default)]
+pub struct ContentEdgesData {
+    pub edges: Vec<Edge>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub missing_blobs: Vec<VersionHash>,
+}
+
 /// Intermediate loaded representation passed to a backend for indexing.
 pub struct LoadedStore {
+    pub kinora_root: PathBuf,
     pub events: Vec<IndexedEvent>,
     pub typed_meta: HashMap<EventHash, BTreeMap<String, TypedValue>>,
     pub edges: Vec<Edge>,
     pub root_meta: RootMetadata,
     pub diagnostics: Vec<Diagnostic>,
     pub missing_blobs: Vec<VersionHash>,
-    pub content_refs_loaded: bool,
+    /// `Some` when `options.index_content_refs` was `true`; `None` when deferred
+    /// to lazy `OnceLock` loading on first content-edge query.
+    pub initial_content_edges: Option<ContentEdgesData>,
 }
 
 /// Load a store directly from `Ledger` + `kinora::roots::*`, preserving every
@@ -101,12 +112,30 @@ pub fn load_store(kinora_root: &Path, options: &IndexOptions) -> Result<LoadedSt
                     }
                 }
                 Err(RootsError::MissingVersions { versions }) => {
+                    // Record missing versions in both diagnostics and missing_blobs
+                    // so `is_fresh()` flips false once they arrive, mark the root
+                    // incomplete (disputes unknown), and fall back to unioning
+                    // entries from every readable head so kinos held only by this
+                    // root do not vanish and forks are not hidden.
+                    missing_blobs.extend(versions.iter().cloned());
                     diagnostics.push(Diagnostic::MissingRootVersions {
                         root: root_name.clone(),
                         versions,
                     });
                     root_meta.incomplete_roots.insert(root_name.clone());
-                    continue;
+                    for head in &heads {
+                        match read_blob_opt(&store, head)? {
+                            Some(bytes) => kinographs.push(RootKinograph::parse(&bytes)?),
+                            None => {
+                                let hex = head.as_hex().to_owned();
+                                diagnostics.push(Diagnostic::MissingBlob {
+                                    hash: hex.clone(),
+                                    context: format!("root head of `{root_name}`"),
+                                });
+                                missing_blobs.push(hex);
+                            }
+                        }
+                    }
                 }
                 Err(other) => return Err(IndexError::Roots(other)),
             }
@@ -186,7 +215,7 @@ pub fn load_store(kinora_root: &Path, options: &IndexOptions) -> Result<LoadedSt
 
     let mut events: Vec<IndexedEvent> = Vec::with_capacity(raw_events.len());
     for (event_hash, ev) in &raw_events {
-        let is_birth = ev.parents.is_empty();
+        let is_birth = ev.is_birth();
         let is_tip = referenced_by_id
             .get(ev.id.as_str())
             .is_none_or(|refs| !refs.contains(ev.hash.as_str()));
@@ -221,6 +250,7 @@ pub fn load_store(kinora_root: &Path, options: &IndexOptions) -> Result<LoadedSt
             edges.push(Edge {
                 from_id: ev.id.clone(),
                 from_version: ev.version.clone(),
+                from_is_tip: ev.is_tip,
                 edge_type: "parent".to_owned(),
                 target,
                 to_version: None,
@@ -232,9 +262,12 @@ pub fn load_store(kinora_root: &Path, options: &IndexOptions) -> Result<LoadedSt
         let mut parsed_map: BTreeMap<String, TypedValue> = BTreeMap::new();
         for (k, raw_v) in &ev.metadata {
             let ty = effective_key_type(k, &options.key_types);
-            let tv = parse_metadata_value(&ev.event_hash, k, raw_v, ty, &mut diagnostics);
-            collect_metadata_edges(ev, k, &tv, &known_ids, &mut edges);
-            parsed_map.insert(k.clone(), tv);
+            if let Some(tv) =
+                parse_metadata_value(&ev.event_hash, k, raw_v, ty, &mut diagnostics)
+            {
+                collect_metadata_edges(ev, k, &tv, &known_ids, &mut edges);
+                parsed_map.insert(k.clone(), tv);
+            }
         }
         typed_meta.insert(ev.event_hash.clone(), parsed_map);
 
@@ -251,11 +284,11 @@ pub fn load_store(kinora_root: &Path, options: &IndexOptions) -> Result<LoadedSt
                             } else {
                                 EdgeTarget::Unresolved(entry.id)
                             };
-                            let to_version =
-                                (!entry.pin.is_empty()).then_some(entry.pin);
+                            let to_version = (!entry.pin.is_empty()).then_some(entry.pin);
                             edges.push(Edge {
                                 from_id: ev.id.clone(),
                                 from_version: ev.version.clone(),
+                                from_is_tip: ev.is_tip,
                                 edge_type: "entry".to_owned(),
                                 target,
                                 to_version,
@@ -283,24 +316,28 @@ pub fn load_store(kinora_root: &Path, options: &IndexOptions) -> Result<LoadedSt
     }
 
     // 5. Optional eager content (`kino://`) edges from tip markdown blobs.
-    let content_refs_loaded = if options.index_content_refs {
-        let (content_edges, content_missing) =
-            extract_content_edges(kinora_root, &events, &known_ids, &mut diagnostics)?;
-        edges.extend(content_edges);
-        missing_blobs.extend(content_missing);
-        true
+    let initial_content_edges = if options.index_content_refs {
+        let mut c_diags = Vec::new();
+        let (c_edges, c_missing) =
+            extract_content_edges(kinora_root, &events, &known_ids, &mut c_diags)?;
+        Some(ContentEdgesData {
+            edges: c_edges,
+            diagnostics: c_diags,
+            missing_blobs: c_missing,
+        })
     } else {
-        false
+        None
     };
 
     Ok(LoadedStore {
+        kinora_root: kinora_root.to_path_buf(),
         events,
         typed_meta,
         edges,
         root_meta,
         diagnostics,
         missing_blobs,
-        content_refs_loaded,
+        initial_content_edges,
     })
 }
 
@@ -342,6 +379,7 @@ pub fn extract_content_edges(
                         edges.push(Edge {
                             from_id: ev.id.clone(),
                             from_version: ev.version.clone(),
+                            from_is_tip: true,
                             edge_type: "ref".to_owned(),
                             target,
                             to_version: None,
@@ -379,6 +417,7 @@ fn collect_metadata_edges(
             edges.push(Edge {
                 from_id: ev.id.clone(),
                 from_version: ev.version.clone(),
+                from_is_tip: ev.is_tip,
                 edge_type: key.to_owned(),
                 target,
                 to_version: None,
@@ -396,6 +435,7 @@ fn collect_metadata_edges(
                     edges.push(Edge {
                         from_id: ev.id.clone(),
                         from_version: ev.version.clone(),
+                        from_is_tip: ev.is_tip,
                         edge_type: key.to_owned(),
                         target,
                         to_version: None,
@@ -414,6 +454,7 @@ fn collect_metadata_edges(
                 edges.push(Edge {
                     from_id: ev.id.clone(),
                     from_version: ev.version.clone(),
+                    from_is_tip: ev.is_tip,
                     edge_type: item.edge_type.clone(),
                     target,
                     to_version: None,

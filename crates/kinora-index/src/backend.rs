@@ -1,23 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Mutex, OnceLock};
 
 use kinora::hash::Hash;
 use kinora::paths::find_blob_path;
 
 use crate::fingerprint::StoreFingerprint;
-use crate::load::{extract_content_edges, load_store, LoadedStore};
+use crate::load::{extract_content_edges, load_store, ContentEdgesData, LoadedStore};
 use crate::pred::{eval_pred, Pred, PredMatch, PredScope, PredValue};
 use crate::types::{
-    Diagnostic, Edge, EdgeSource, EventHash, IndexError, IndexOptions, IndexedEvent, KinoId,
-    LatestOne, RootMetadata, TypedValue, VersionHash,
+    Diagnostic, Edge, EdgeScope, EdgeSource, EdgeTarget, EventHash, IndexError, IndexOptions,
+    IndexedEvent, KinoId, LatestOne, RootMetadata, TypedValue, VersionHash,
 };
 use crate::walk::{Direction, Walk, WalkResult};
 
 /// Pluggable backend trait for `kinora-index`.
 pub trait IndexBackend {
     fn from_loaded(loaded: LoadedStore) -> Self;
-    fn add_content_edges(&mut self, edges: Vec<Edge>);
+    fn ensure_content_refs(&self) -> Result<(), IndexError>;
+    fn content_refs_loaded(&self) -> bool;
 
     // Event & identity accessors
     fn event(&self, event_hash: &str) -> Option<&IndexedEvent>;
@@ -39,12 +41,14 @@ pub trait IndexBackend {
         id: &str,
         source: Option<EdgeSource>,
         edge_type: Option<&str>,
+        scope: EdgeScope,
     ) -> Vec<&Edge>;
     fn edges_to(
         &self,
         target: &str,
         source: Option<EdgeSource>,
         edge_type: Option<&str>,
+        scope: EdgeScope,
     ) -> Vec<&Edge>;
     fn name_to_ids(&self, name: &str) -> Vec<KinoId>;
     fn latest_per_subject(
@@ -61,15 +65,43 @@ pub trait IndexBackend {
     ) -> LatestOne;
     fn walk(&self, walk: &Walk) -> WalkResult;
 
-    // Root metadata & diagnostics
+    // Root metadata, missing blobs & diagnostics
     fn root_metadata(&self) -> &RootMetadata;
-    fn diagnostics(&self) -> &[Diagnostic];
-    fn add_diagnostics(&mut self, diags: Vec<Diagnostic>);
-    fn known_ids(&self) -> HashSet<KinoId>;
+    fn diagnostics(&self) -> Vec<Diagnostic>;
+    fn missing_blobs(&self) -> Vec<VersionHash>;
+}
+
+struct ContentEdgeMaps {
+    out_edges: HashMap<KinoId, Vec<Edge>>,
+    in_edges: HashMap<KinoId, Vec<Edge>>,
+    diagnostics: Vec<Diagnostic>,
+    missing_blobs: Vec<VersionHash>,
+}
+
+impl ContentEdgeMaps {
+    fn from_data(data: ContentEdgesData) -> Self {
+        let mut out_edges: HashMap<KinoId, Vec<Edge>> = HashMap::new();
+        let mut in_edges: HashMap<KinoId, Vec<Edge>> = HashMap::new();
+        for edge in data.edges {
+            let target_key = edge.target.as_str().to_owned();
+            out_edges
+                .entry(edge.from_id.clone())
+                .or_default()
+                .push(edge.clone());
+            in_edges.entry(target_key).or_default().push(edge);
+        }
+        Self {
+            out_edges,
+            in_edges,
+            diagnostics: data.diagnostics,
+            missing_blobs: data.missing_blobs,
+        }
+    }
 }
 
 /// Default in-memory Rust-maps backend.
 pub struct MemBackend {
+    kinora_root: PathBuf,
     events: HashMap<EventHash, IndexedEvent>,
     typed_meta: HashMap<EventHash, BTreeMap<String, TypedValue>>,
     by_id: BTreeMap<KinoId, Vec<EventHash>>,
@@ -77,12 +109,21 @@ pub struct MemBackend {
     births_by_id: HashMap<KinoId, Vec<EventHash>>,
     by_version: HashMap<VersionHash, Vec<EventHash>>,
     name_to_ids: HashMap<String, BTreeSet<KinoId>>,
-    /// Inverted index for fast exact-match predicates: `(key, raw_or_elem_value) -> event_hashes`.
+    /// Inverted index for fast exact-match predicates: `(key, canonical_value) -> event_hashes`.
     eq_index: HashMap<(String, String), Vec<EventHash>>,
     out_edges: HashMap<KinoId, Vec<Edge>>,
-    in_edges: HashMap<String, Vec<Edge>>,
+    /// Reverse edges targeting an identity (`Identity` or `Unresolved`), kept
+    /// separate from `in_edges_version` because a kino's id equals its birth version hash.
+    in_edges_id: HashMap<KinoId, Vec<Edge>>,
+    /// Reverse edges targeting a version (`Version` or `Parent`-source `Unresolved`).
+    in_edges_version: HashMap<VersionHash, Vec<Edge>>,
+    /// Lazily-computed tip-only `kino://` content edges (`OnceLock`).
+    content_edges: OnceLock<ContentEdgeMaps>,
     root_meta: RootMetadata,
     diagnostics: Vec<Diagnostic>,
+    /// Diagnostics emitted during queries (e.g. `ForeignSupersedes`, `SupersedesCycle`).
+    query_diagnostics: Mutex<Vec<Diagnostic>>,
+    missing_blobs: Vec<VersionHash>,
 }
 
 impl MemBackend {
@@ -93,7 +134,47 @@ impl MemBackend {
                 .entry(edge.from_id.clone())
                 .or_default()
                 .push(edge.clone());
-            self.in_edges.entry(target_key).or_default().push(edge);
+            match (&edge.target, edge.source) {
+                (EdgeTarget::Version(_), _) | (EdgeTarget::Unresolved(_), EdgeSource::Parent) => {
+                    self.in_edges_version
+                        .entry(target_key)
+                        .or_default()
+                        .push(edge);
+                }
+                _ => {
+                    self.in_edges_id.entry(target_key).or_default().push(edge);
+                }
+            }
+        }
+    }
+
+    fn get_or_load_content_edges(&self) -> &ContentEdgeMaps {
+        self.content_edges.get_or_init(|| {
+            let all: Vec<IndexedEvent> = self.events.values().cloned().collect();
+            let known_ids: HashSet<KinoId> = self.by_id.keys().cloned().collect();
+            let mut diags = Vec::new();
+            match extract_content_edges(&self.kinora_root, &all, &known_ids, &mut diags) {
+                Ok((edges, missing)) => ContentEdgeMaps::from_data(ContentEdgesData {
+                    edges,
+                    diagnostics: diags,
+                    missing_blobs: missing,
+                }),
+                Err(_) => ContentEdgeMaps::from_data(ContentEdgesData {
+                    edges: Vec::new(),
+                    diagnostics: diags,
+                    missing_blobs: Vec::new(),
+                }),
+            }
+        })
+    }
+
+    fn record_query_diagnostic(&self, diag: Diagnostic) {
+        let mut guard = self
+            .query_diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.contains(&diag) {
+            guard.push(diag);
         }
     }
 
@@ -121,16 +202,19 @@ impl MemBackend {
     fn candidate_events(&self, pred: &Pred) -> Option<Vec<&EventHash>> {
         match pred {
             Pred::Eq { key, value } => {
-                let val_str = pred_value_index_key(value)?;
-                Some(
-                    self.eq_index
-                        .get(&(key.clone(), val_str))
-                        .map(|v| v.iter().collect())
-                        .unwrap_or_default(),
-                )
+                let keys = pred_value_index_keys(value);
+                if keys.is_empty() {
+                    return None;
+                }
+                let mut out = Vec::new();
+                for val_str in keys {
+                    if let Some(v) = self.eq_index.get(&(key.clone(), val_str)) {
+                        out.extend(v.iter());
+                    }
+                }
+                Some(out)
             }
             Pred::And(preds) => {
-                // Pick the smallest indexed conjunct as the candidate set.
                 let mut best: Option<Vec<&EventHash>> = None;
                 for p in preds {
                     if let Some(cands) = self.candidate_events(p)
@@ -145,20 +229,40 @@ impl MemBackend {
         }
     }
 
-    fn is_superseded_record(&self, record_id: &str) -> bool {
-        self.in_edges.get(record_id).is_some_and(|edges| {
-            edges
-                .iter()
-                .any(|e| e.source == EdgeSource::Metadata && e.edge_type == "supersedes")
-        })
+    fn edge_matches_scope(edge: &Edge, scope: EdgeScope) -> bool {
+        match scope {
+            EdgeScope::Tip => edge.from_is_tip,
+            EdgeScope::All => true,
+        }
     }
 }
 
-fn pred_value_index_key(pv: &PredValue) -> Option<String> {
+fn pred_value_index_keys(pv: &PredValue) -> Vec<String> {
     match pv {
-        PredValue::String(s) | PredValue::Time(s) | PredValue::Ref(s) => Some(s.clone()),
-        PredValue::Int(n) => Some(n.to_string()),
-        PredValue::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
+        PredValue::String(s) | PredValue::Ref(s) => {
+            let mut keys = vec![s.clone()];
+            // A string operand compared against a declared Time key matches its
+            // canonical UTC instant in `eq_index`.
+            if let Ok(ts) = s.trim().parse::<jiff::Timestamp>() {
+                let canon = ts.to_string();
+                if canon != *s {
+                    keys.push(canon);
+                }
+            }
+            keys
+        }
+        PredValue::Time(s) => {
+            let mut keys = vec![s.clone()];
+            if let Ok(ts) = s.trim().parse::<jiff::Timestamp>() {
+                let canon = ts.to_string();
+                if canon != *s {
+                    keys.push(canon);
+                }
+            }
+            keys
+        }
+        PredValue::Int(n) => vec![n.to_string()],
+        PredValue::Bool(b) => vec![if *b { "true" } else { "false" }.to_owned()],
     }
 }
 
@@ -169,9 +273,15 @@ fn index_typed_value(
     eq_index: &mut HashMap<(String, String), Vec<EventHash>>,
 ) {
     match tv {
-        TypedValue::String(s) | TypedValue::Time(s) | TypedValue::Ref(s) => {
+        TypedValue::String(s) | TypedValue::Ref(s) => {
             eq_index
                 .entry((key.to_owned(), s.clone()))
+                .or_default()
+                .push(eh.clone());
+        }
+        TypedValue::Time { canonical, .. } => {
+            eq_index
+                .entry((key.to_owned(), canonical.clone()))
                 .or_default()
                 .push(eh.clone());
         }
@@ -266,7 +376,13 @@ impl IndexBackend for MemBackend {
             });
         }
 
+        let content_edges = OnceLock::new();
+        if let Some(initial) = loaded.initial_content_edges {
+            let _ = content_edges.set(ContentEdgeMaps::from_data(initial));
+        }
+
         let mut backend = Self {
+            kinora_root: loaded.kinora_root,
             events,
             typed_meta: loaded.typed_meta,
             by_id,
@@ -276,16 +392,37 @@ impl IndexBackend for MemBackend {
             name_to_ids,
             eq_index,
             out_edges: HashMap::new(),
-            in_edges: HashMap::new(),
+            in_edges_id: HashMap::new(),
+            in_edges_version: HashMap::new(),
+            content_edges,
             root_meta: loaded.root_meta,
             diagnostics: loaded.diagnostics,
+            query_diagnostics: Mutex::new(Vec::new()),
+            missing_blobs: loaded.missing_blobs,
         };
         backend.index_edges(loaded.edges);
         backend
     }
 
-    fn add_content_edges(&mut self, edges: Vec<Edge>) {
-        self.index_edges(edges);
+    fn ensure_content_refs(&self) -> Result<(), IndexError> {
+        if self.content_edges.get().is_some() {
+            return Ok(());
+        }
+        let all: Vec<IndexedEvent> = self.events.values().cloned().collect();
+        let known_ids: HashSet<KinoId> = self.by_id.keys().cloned().collect();
+        let mut diags = Vec::new();
+        let (edges, missing) =
+            extract_content_edges(&self.kinora_root, &all, &known_ids, &mut diags)?;
+        let _ = self.content_edges.set(ContentEdgeMaps::from_data(ContentEdgesData {
+            edges,
+            diagnostics: diags,
+            missing_blobs: missing,
+        }));
+        Ok(())
+    }
+
+    fn content_refs_loaded(&self) -> bool {
+        self.content_edges.get().is_some()
     }
 
     fn event(&self, event_hash: &str) -> Option<&IndexedEvent> {
@@ -405,17 +542,32 @@ impl IndexBackend for MemBackend {
         id: &str,
         source: Option<EdgeSource>,
         edge_type: Option<&str>,
+        scope: EdgeScope,
     ) -> Vec<&Edge> {
-        self.out_edges
-            .get(id)
-            .map(|edges| {
+        let mut out = Vec::new();
+        if source != Some(EdgeSource::Content)
+            && let Some(edges) = self.out_edges.get(id)
+        {
+            out.extend(
                 edges
                     .iter()
+                    .filter(|e| Self::edge_matches_scope(e, scope))
                     .filter(|e| source.is_none_or(|s| e.source == s))
-                    .filter(|e| edge_type.is_none_or(|t| e.edge_type == t))
-                    .collect()
-            })
-            .unwrap_or_default()
+                    .filter(|e| edge_type.is_none_or(|t| e.edge_type == t)),
+            );
+        }
+        if matches!(source, None | Some(EdgeSource::Content)) {
+            let cmap = self.get_or_load_content_edges();
+            if let Some(edges) = cmap.out_edges.get(id) {
+                out.extend(
+                    edges
+                        .iter()
+                        .filter(|e| Self::edge_matches_scope(e, scope))
+                        .filter(|e| edge_type.is_none_or(|t| e.edge_type == t)),
+                );
+            }
+        }
+        out
     }
 
     fn edges_to(
@@ -423,17 +575,72 @@ impl IndexBackend for MemBackend {
         target: &str,
         source: Option<EdgeSource>,
         edge_type: Option<&str>,
+        scope: EdgeScope,
     ) -> Vec<&Edge> {
-        self.in_edges
-            .get(target)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .filter(|e| source.is_none_or(|s| e.source == s))
-                    .filter(|e| edge_type.is_none_or(|t| e.edge_type == t))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut out = Vec::new();
+        match source {
+            Some(EdgeSource::Parent) => {
+                if let Some(edges) = self.in_edges_version.get(target) {
+                    out.extend(
+                        edges
+                            .iter()
+                            .filter(|e| Self::edge_matches_scope(e, scope))
+                            .filter(|e| e.source == EdgeSource::Parent)
+                            .filter(|e| edge_type.is_none_or(|t| e.edge_type == t)),
+                    );
+                }
+            }
+            Some(EdgeSource::Content) => {
+                let cmap = self.get_or_load_content_edges();
+                if let Some(edges) = cmap.in_edges.get(target) {
+                    out.extend(
+                        edges
+                            .iter()
+                            .filter(|e| Self::edge_matches_scope(e, scope))
+                            .filter(|e| edge_type.is_none_or(|t| e.edge_type == t)),
+                    );
+                }
+            }
+            Some(s) => {
+                if let Some(edges) = self.in_edges_id.get(target) {
+                    out.extend(
+                        edges
+                            .iter()
+                            .filter(|e| Self::edge_matches_scope(e, scope))
+                            .filter(|e| e.source == s)
+                            .filter(|e| edge_type.is_none_or(|t| e.edge_type == t)),
+                    );
+                }
+            }
+            None => {
+                if let Some(edges) = self.in_edges_id.get(target) {
+                    out.extend(
+                        edges
+                            .iter()
+                            .filter(|e| Self::edge_matches_scope(e, scope))
+                            .filter(|e| edge_type.is_none_or(|t| e.edge_type == t)),
+                    );
+                }
+                if let Some(edges) = self.in_edges_version.get(target) {
+                    out.extend(
+                        edges
+                            .iter()
+                            .filter(|e| Self::edge_matches_scope(e, scope))
+                            .filter(|e| edge_type.is_none_or(|t| e.edge_type == t)),
+                    );
+                }
+                let cmap = self.get_or_load_content_edges();
+                if let Some(edges) = cmap.in_edges.get(target) {
+                    out.extend(
+                        edges
+                            .iter()
+                            .filter(|e| Self::edge_matches_scope(e, scope))
+                            .filter(|e| edge_type.is_none_or(|t| e.edge_type == t)),
+                    );
+                }
+            }
+        }
+        out
     }
 
     fn name_to_ids(&self, name: &str) -> Vec<KinoId> {
@@ -451,8 +658,10 @@ impl IndexBackend for MemBackend {
     ) -> BTreeMap<KinoId, Vec<KinoId>> {
         let mut out: BTreeMap<KinoId, Vec<KinoId>> = BTreeMap::new();
         for &subject in subjects {
-            let mut records: BTreeSet<KinoId> = BTreeSet::new();
-            // Use eq_index for O(k) lookup of records targeting this subject.
+            // 1. Gather all candidate record identities whose tip matches
+            //    `subject_key == subject` AND `where_pred`.
+            let mut candidates: BTreeSet<KinoId> = BTreeSet::new();
+            let mut candidate_tip_versions: HashMap<KinoId, HashSet<VersionHash>> = HashMap::new();
             if let Some(cands) = self.eq_index.get(&(subject_key.to_owned(), subject.to_owned())) {
                 for eh in cands {
                     let Some(ev) = self.events.get(eh) else {
@@ -469,13 +678,74 @@ impl IndexBackend for MemBackend {
                     {
                         continue;
                     }
-                    if !self.is_superseded_record(&ev.id) {
-                        records.insert(ev.id.clone());
+                    candidates.insert(ev.id.clone());
+                    candidate_tip_versions
+                        .entry(ev.id.clone())
+                        .or_default()
+                        .insert(ev.version.clone());
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+
+            // 2. Count only `supersedes` edges whose `from_version` is a matching
+            //    tip of a SAME-SUBJECT candidate. Foreign-subject `supersedes`
+            //    edges are ignored and reported as diagnostics.
+            let mut superseded: HashSet<KinoId> = HashSet::new();
+            let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+
+            for cand_id in &candidates {
+                if let Some(edges) = self.in_edges_id.get(cand_id) {
+                    for edge in edges {
+                        if edge.source != EdgeSource::Metadata
+                            || edge.edge_type != "supersedes"
+                            || !edge.from_is_tip
+                        {
+                            continue;
+                        }
+                        let valid_same_subject = candidate_tip_versions
+                            .get(&edge.from_id)
+                            .is_some_and(|vers| vers.contains(&edge.from_version));
+                        if valid_same_subject {
+                            superseded.insert(cand_id.clone());
+                            adj.entry(edge.from_id.as_str())
+                                .or_default()
+                                .push(cand_id.as_str());
+                        } else {
+                            self.record_query_diagnostic(Diagnostic::ForeignSupersedes {
+                                from_id: edge.from_id.clone(),
+                                target_id: cand_id.clone(),
+                                subject: subject.to_owned(),
+                            });
+                        }
                     }
                 }
             }
-            if !records.is_empty() {
-                out.insert(subject.to_owned(), records.into_iter().collect());
+
+            // Detect any cycle in the same-subject supersedes graph.
+            let cycle_members = find_cycle_members(&candidates, &adj);
+            if !cycle_members.is_empty() {
+                self.record_query_diagnostic(Diagnostic::SupersedesCycle {
+                    subject: subject.to_owned(),
+                    members: cycle_members.clone(),
+                });
+            }
+
+            let mut latest: Vec<KinoId> = candidates
+                .iter()
+                .filter(|id| !superseded.contains(*id))
+                .cloned()
+                .collect();
+
+            // If every candidate was superseded (pure cycle), surface the cycle
+            // members so `latest_one` reports `Contested` rather than `None`.
+            if latest.is_empty() && !cycle_members.is_empty() {
+                latest = cycle_members;
+            }
+
+            if !latest.is_empty() {
+                out.insert(subject.to_owned(), latest);
             }
         }
         out
@@ -535,13 +805,57 @@ impl IndexBackend for MemBackend {
             let mut neighbors: Vec<KinoId> = Vec::new();
             for we in &walk.edges {
                 if matches!(we.direction, Direction::Outgoing | Direction::Both) {
-                    for edge in self.edges_from(&node_id, Some(we.source), Some(&we.edge_type)) {
-                        neighbors.push(edge.target.as_str().to_owned());
+                    for edge in self.edges_from(
+                        &node_id,
+                        Some(we.source),
+                        Some(&we.edge_type),
+                        walk.edge_scope,
+                    ) {
+                        match &edge.target {
+                            EdgeTarget::Identity(id) => neighbors.push(id.clone()),
+                            EdgeTarget::Version(ver) => {
+                                if let Some(ev_hashes) = self.by_version.get(ver) {
+                                    for eh in ev_hashes {
+                                        if let Some(ev) = self.events.get(eh) {
+                                            neighbors.push(ev.id.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            EdgeTarget::Unresolved(_) => {}
+                        }
                     }
                 }
                 if matches!(we.direction, Direction::Incoming | Direction::Both) {
-                    for edge in self.edges_to(&node_id, Some(we.source), Some(&we.edge_type)) {
-                        neighbors.push(edge.from_id.clone());
+                    if we.source == EdgeSource::Parent {
+                        // Parent edges target versions; check incoming parent edges
+                        // for every version belonging to `node_id`.
+                        if let Some(ev_hashes) = self.by_id.get(&node_id) {
+                            let mut seen_vers: HashSet<&str> = HashSet::new();
+                            for eh in ev_hashes {
+                                if let Some(ev) = self.events.get(eh)
+                                    && seen_vers.insert(ev.version.as_str())
+                                {
+                                    for edge in self.edges_to(
+                                        &ev.version,
+                                        Some(EdgeSource::Parent),
+                                        Some(&we.edge_type),
+                                        walk.edge_scope,
+                                    ) {
+                                        neighbors.push(edge.from_id.clone());
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for edge in self.edges_to(
+                            &node_id,
+                            Some(we.source),
+                            Some(&we.edge_type),
+                            walk.edge_scope,
+                        ) {
+                            neighbors.push(edge.from_id.clone());
+                        }
                     }
                 }
             }
@@ -559,17 +873,55 @@ impl IndexBackend for MemBackend {
         &self.root_meta
     }
 
-    fn diagnostics(&self) -> &[Diagnostic] {
-        &self.diagnostics
+    fn diagnostics(&self) -> Vec<Diagnostic> {
+        let mut out = self.diagnostics.clone();
+        if let Some(cmap) = self.content_edges.get() {
+            out.extend(cmap.diagnostics.iter().cloned());
+        }
+        let guard = self
+            .query_diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        out.extend(guard.iter().cloned());
+        out
     }
 
-    fn add_diagnostics(&mut self, diags: Vec<Diagnostic>) {
-        self.diagnostics.extend(diags);
+    fn missing_blobs(&self) -> Vec<VersionHash> {
+        let mut out = self.missing_blobs.clone();
+        if let Some(cmap) = self.content_edges.get() {
+            out.extend(cmap.missing_blobs.iter().cloned());
+        }
+        out
     }
+}
 
-    fn known_ids(&self) -> HashSet<KinoId> {
-        self.by_id.keys().cloned().collect()
+/// Find all nodes in `candidates` that participate in a directed cycle in `adj`.
+fn find_cycle_members(
+    candidates: &BTreeSet<KinoId>,
+    adj: &HashMap<&str, Vec<&str>>,
+) -> Vec<KinoId> {
+    // A node `u` is on a cycle iff `u` can reach itself via >= 1 step in `adj`.
+    let mut members = Vec::new();
+    for start in candidates {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&str> = adj
+            .get(start.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .to_vec();
+        while let Some(cur) = stack.pop() {
+            if cur == start.as_str() {
+                members.push(start.clone());
+                break;
+            }
+            if seen.insert(cur)
+                && let Some(nexts) = adj.get(cur)
+            {
+                stack.extend(nexts.iter().copied());
+            }
+        }
     }
+    members
 }
 
 /// Derived, rebuildable index over one `.kinora/` store.
@@ -578,8 +930,6 @@ pub struct Index<B: IndexBackend = MemBackend> {
     options: IndexOptions,
     fingerprint: StoreFingerprint,
     backend: B,
-    missing_blobs: Vec<VersionHash>,
-    content_refs_loaded: bool,
 }
 
 impl Index<MemBackend> {
@@ -600,16 +950,12 @@ impl<B: IndexBackend> Index<B> {
         let kinora_root = kinora_root.into();
         let fingerprint = StoreFingerprint::compute(&kinora_root)?;
         let loaded = load_store(&kinora_root, &options)?;
-        let missing_blobs = loaded.missing_blobs.clone();
-        let content_refs_loaded = loaded.content_refs_loaded;
         let backend = B::from_loaded(loaded);
         Ok(Self {
             kinora_root,
             options,
             fingerprint,
             backend,
-            missing_blobs,
-            content_refs_loaded,
         })
     }
 
@@ -623,24 +969,33 @@ impl<B: IndexBackend> Index<B> {
 
     /// True if any root had `MissingVersions` or any referenced blob was missing.
     pub fn is_incomplete(&self) -> bool {
-        !self.missing_blobs.is_empty() || !self.backend.root_metadata().incomplete_roots.is_empty()
+        !self.backend.missing_blobs().is_empty()
+            || !self.backend.root_metadata().incomplete_roots.is_empty()
+    }
+
+    /// Check whether this index matches a precomputed `StoreFingerprint` and
+    /// whether any previously-missing blob has since appeared on disk.
+    /// Useful when callers compute `StoreFingerprint::compute` outside a lock.
+    pub fn matches_fingerprint(&self, current: StoreFingerprint) -> bool {
+        if current != self.fingerprint {
+            return false;
+        }
+        for hex in self.backend.missing_blobs() {
+            if let Ok(hash) = Hash::from_str(&hex)
+                && find_blob_path(&self.kinora_root, &hash).is_some()
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Check whether this index still matches the on-disk store.
     /// Returns `false` if the fingerprint changed OR if any previously-missing
     /// blob has since appeared on disk.
     pub fn is_fresh(&self) -> Result<bool, IndexError> {
-        if StoreFingerprint::compute(&self.kinora_root)? != self.fingerprint {
-            return Ok(false);
-        }
-        for hex in &self.missing_blobs {
-            if let Ok(hash) = Hash::from_str(hex)
-                && find_blob_path(&self.kinora_root, &hash).is_some()
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        let current = StoreFingerprint::compute(&self.kinora_root)?;
+        Ok(self.matches_fingerprint(current))
     }
 
     /// Re-check freshness and rebuild in place if stale. Returns `true` if rebuilt.
@@ -653,26 +1008,15 @@ impl<B: IndexBackend> Index<B> {
         Ok(true)
     }
 
-    /// Lazily load tip-only `kino://` content edges if they were not loaded
-    /// during initial build. No-op if already loaded.
-    pub fn ensure_content_refs(&mut self) -> Result<(), IndexError> {
-        if self.content_refs_loaded {
-            return Ok(());
-        }
-        let all: Vec<IndexedEvent> = self.backend.all_events().into_iter().cloned().collect();
-        let known_ids = self.backend.known_ids();
-        let mut diags = Vec::new();
-        let (edges, missing) =
-            extract_content_edges(&self.kinora_root, &all, &known_ids, &mut diags)?;
-        self.backend.add_content_edges(edges);
-        self.backend.add_diagnostics(diags);
-        self.missing_blobs.extend(missing);
-        self.content_refs_loaded = true;
-        Ok(())
+    /// Explicitly preload tip-only `kino://` content edges. No-op if already loaded.
+    /// (Queries over `EdgeSource::Content` or `source = None` also load them
+    /// lazily via `OnceLock`.)
+    pub fn ensure_content_refs(&self) -> Result<(), IndexError> {
+        self.backend.ensure_content_refs()
     }
 
     pub fn content_refs_loaded(&self) -> bool {
-        self.content_refs_loaded
+        self.backend.content_refs_loaded()
     }
 
     // Delegated query & accessor API
@@ -725,22 +1069,49 @@ impl<B: IndexBackend> Index<B> {
         self.backend.query(pred, scope)
     }
 
+    /// Outgoing edges from `id` (defaults to `EdgeScope::Tip`: edges whose
+    /// `from_version` is an unsuperseded tip of `id`).
     pub fn edges_from(
         &self,
         id: &str,
         source: Option<EdgeSource>,
         edge_type: Option<&str>,
     ) -> Vec<&Edge> {
-        self.backend.edges_from(id, source, edge_type)
+        self.backend
+            .edges_from(id, source, edge_type, EdgeScope::Tip)
     }
 
+    /// Outgoing edges from `id` with explicit `EdgeScope` (`Tip` or `All`).
+    pub fn edges_from_with_scope(
+        &self,
+        id: &str,
+        source: Option<EdgeSource>,
+        edge_type: Option<&str>,
+        scope: EdgeScope,
+    ) -> Vec<&Edge> {
+        self.backend.edges_from(id, source, edge_type, scope)
+    }
+
+    /// Incoming edges targeting `target` (defaults to `EdgeScope::Tip`).
     pub fn edges_to(
         &self,
         target: &str,
         source: Option<EdgeSource>,
         edge_type: Option<&str>,
     ) -> Vec<&Edge> {
-        self.backend.edges_to(target, source, edge_type)
+        self.backend
+            .edges_to(target, source, edge_type, EdgeScope::Tip)
+    }
+
+    /// Incoming edges targeting `target` with explicit `EdgeScope` (`Tip` or `All`).
+    pub fn edges_to_with_scope(
+        &self,
+        target: &str,
+        source: Option<EdgeSource>,
+        edge_type: Option<&str>,
+        scope: EdgeScope,
+    ) -> Vec<&Edge> {
+        self.backend.edges_to(target, source, edge_type, scope)
     }
 
     pub fn name_to_ids(&self, name: &str) -> Vec<KinoId> {
@@ -774,7 +1145,7 @@ impl<B: IndexBackend> Index<B> {
         self.backend.root_metadata()
     }
 
-    pub fn diagnostics(&self) -> &[Diagnostic] {
+    pub fn diagnostics(&self) -> Vec<Diagnostic> {
         self.backend.diagnostics()
     }
 }

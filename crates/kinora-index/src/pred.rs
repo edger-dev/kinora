@@ -9,7 +9,7 @@ pub enum PredScope {
     /// identity matches if any tip matches, and the matched tip(s) are reported.
     #[default]
     Tip,
-    /// Evaluate against birth event(s) (`parents.is_empty()`).
+    /// Evaluate against birth event(s) (`id == version && parents.is_empty()`).
     Birth,
     /// Evaluate against any event of the identity.
     Any,
@@ -126,121 +126,223 @@ pub struct PredMatch {
     pub matched_events: Vec<EventHash>,
 }
 
-/// Evaluate `pred` against one event's parsed metadata map.
+/// Kleene three-valued logic for predicate evaluation with `ParseFallback` values.
+///
+/// Any typed comparison on a `ParseFallback` value yields `Unknown`, and
+/// `not(Unknown) == Unknown` (which does not match), so `not` never matches
+/// parse-fallback values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+impl TriBool {
+    fn from_bool(b: bool) -> Self {
+        if b {
+            TriBool::True
+        } else {
+            TriBool::False
+        }
+    }
+
+    fn not(self) -> Self {
+        match self {
+            TriBool::True => TriBool::False,
+            TriBool::False => TriBool::True,
+            TriBool::Unknown => TriBool::Unknown,
+        }
+    }
+}
+
+/// Evaluate `pred` against one event's parsed metadata map using three-valued
+/// logic; returns `true` iff the final result is `TriBool::True`.
 pub fn eval_pred(pred: &Pred, typed_meta: &BTreeMap<String, TypedValue>) -> bool {
+    matches!(eval_pred_tri(pred, typed_meta), TriBool::True)
+}
+
+pub fn eval_pred_tri(pred: &Pred, typed_meta: &BTreeMap<String, TypedValue>) -> TriBool {
     match pred {
-        Pred::Has { key } => typed_meta.contains_key(key),
-        Pred::Eq { key, value } => typed_meta
-            .get(key)
-            .is_some_and(|tv| typed_eq(tv, value)),
-        Pred::Range { key, lo, hi } => typed_meta
-            .get(key)
-            .is_some_and(|tv| typed_range(tv, lo.as_ref(), hi.as_ref())),
-        Pred::Prefix { key, prefix } => typed_meta
-            .get(key)
-            .is_some_and(|tv| typed_prefix(tv, prefix)),
-        Pred::And(preds) => preds.iter().all(|p| eval_pred(p, typed_meta)),
-        Pred::Or(preds) => preds.iter().any(|p| eval_pred(p, typed_meta)),
-        Pred::Not(inner) => !eval_pred(inner, typed_meta),
+        Pred::Has { key } => TriBool::from_bool(typed_meta.contains_key(key)),
+        Pred::Eq { key, value } => match typed_meta.get(key) {
+            None => TriBool::False,
+            Some(tv) => typed_eq(tv, value),
+        },
+        Pred::Range { key, lo, hi } => match typed_meta.get(key) {
+            None => TriBool::False,
+            Some(tv) => typed_range(tv, lo.as_ref(), hi.as_ref()),
+        },
+        Pred::Prefix { key, prefix } => match typed_meta.get(key) {
+            None => TriBool::False,
+            Some(tv) => typed_prefix(tv, prefix),
+        },
+        Pred::And(preds) => {
+            let mut saw_unknown = false;
+            for p in preds {
+                match eval_pred_tri(p, typed_meta) {
+                    TriBool::False => return TriBool::False,
+                    TriBool::Unknown => saw_unknown = true,
+                    TriBool::True => {}
+                }
+            }
+            if saw_unknown {
+                TriBool::Unknown
+            } else {
+                TriBool::True
+            }
+        }
+        Pred::Or(preds) => {
+            let mut saw_unknown = false;
+            for p in preds {
+                match eval_pred_tri(p, typed_meta) {
+                    TriBool::True => return TriBool::True,
+                    TriBool::Unknown => saw_unknown = true,
+                    TriBool::False => {}
+                }
+            }
+            if saw_unknown {
+                TriBool::Unknown
+            } else {
+                TriBool::False
+            }
+        }
+        Pred::Not(inner) => eval_pred_tri(inner, typed_meta).not(),
     }
 }
 
-fn typed_eq(tv: &TypedValue, pv: &PredValue) -> bool {
+fn typed_eq(tv: &TypedValue, pv: &PredValue) -> TriBool {
     match (tv, pv) {
-        // ParseFallback NEVER matches typed comparisons.
-        (TypedValue::ParseFallback(_), _) => false,
-        (TypedValue::String(a), PredValue::String(b)) => a == b,
-        (TypedValue::Time(a), PredValue::Time(b) | PredValue::String(b)) => a == b,
-        (TypedValue::Int(a), PredValue::Int(b)) => a == b,
-        (TypedValue::Bool(a), PredValue::Bool(b)) => a == b,
-        (TypedValue::Ref(a), PredValue::Ref(b) | PredValue::String(b)) => a == b,
-        // `eq` on a list-typed key = membership.
-        (TypedValue::List(items), target) => items.iter().any(|item| typed_eq(item, target)),
-        (TypedValue::Links(items), PredValue::Ref(id) | PredValue::String(id)) => {
-            items.iter().any(|item| item.target == *id)
+        (TypedValue::ParseFallback(_), _) => TriBool::Unknown,
+        // Undeclared key (String) with Time operand: lexicographical comparison per RFC.
+        (TypedValue::String(a), PredValue::String(b) | PredValue::Time(b)) => {
+            TriBool::from_bool(a == b)
         }
-        _ => false,
+        // Declared Time key: compare parsed instants.
+        (TypedValue::Time { nanos, .. }, PredValue::Time(b) | PredValue::String(b)) => {
+            match b.trim().parse::<jiff::Timestamp>() {
+                Ok(bt) => TriBool::from_bool(*nanos == bt.as_nanosecond()),
+                Err(_) => TriBool::False,
+            }
+        }
+        (TypedValue::Int(a), PredValue::Int(b)) => TriBool::from_bool(a == b),
+        (TypedValue::Bool(a), PredValue::Bool(b)) => TriBool::from_bool(a == b),
+        (TypedValue::Ref(a), PredValue::Ref(b) | PredValue::String(b)) => {
+            TriBool::from_bool(a == b)
+        }
+        // `eq` on a list-typed key = membership.
+        (TypedValue::List(items), target) => {
+            let mut saw_unknown = false;
+            for item in items {
+                match typed_eq(item, target) {
+                    TriBool::True => return TriBool::True,
+                    TriBool::Unknown => saw_unknown = true,
+                    TriBool::False => {}
+                }
+            }
+            if saw_unknown {
+                TriBool::Unknown
+            } else {
+                TriBool::False
+            }
+        }
+        (TypedValue::Links(items), PredValue::Ref(id) | PredValue::String(id)) => {
+            TriBool::from_bool(items.iter().any(|item| item.target == *id))
+        }
+        _ => TriBool::False,
     }
 }
 
-fn typed_range(tv: &TypedValue, lo: Option<&PredValue>, hi: Option<&PredValue>) -> bool {
+fn typed_range(tv: &TypedValue, lo: Option<&PredValue>, hi: Option<&PredValue>) -> TriBool {
     match tv {
-        TypedValue::ParseFallback(_) | TypedValue::Bool(_) | TypedValue::List(_) | TypedValue::Links(_) => {
-            false
-        }
+        TypedValue::ParseFallback(_) => TriBool::Unknown,
+        TypedValue::Bool(_) | TypedValue::List(_) | TypedValue::Links(_) => TriBool::False,
         TypedValue::Int(v) => {
             let lo_ok = match lo {
                 None => true,
                 Some(PredValue::Int(l)) => v >= l,
-                Some(_) => return false,
+                Some(_) => return TriBool::False,
             };
             let hi_ok = match hi {
                 None => true,
                 Some(PredValue::Int(h)) => v < h,
-                Some(_) => return false,
+                Some(_) => return TriBool::False,
             };
-            lo_ok && hi_ok
+            TriBool::from_bool(lo_ok && hi_ok)
         }
-        TypedValue::Time(v) => {
-            let Ok(vt) = v.parse::<jiff::Timestamp>() else {
-                return false;
-            };
+        TypedValue::Time { nanos, .. } => {
             let lo_ok = match lo {
                 None => true,
                 Some(PredValue::Time(l) | PredValue::String(l)) => {
-                    let Ok(lt) = l.parse::<jiff::Timestamp>() else {
-                        return false;
+                    let Ok(lt) = l.trim().parse::<jiff::Timestamp>() else {
+                        return TriBool::False;
                     };
-                    vt >= lt
+                    *nanos >= lt.as_nanosecond()
                 }
-                Some(_) => return false,
+                Some(_) => return TriBool::False,
             };
             let hi_ok = match hi {
                 None => true,
                 Some(PredValue::Time(h) | PredValue::String(h)) => {
-                    let Ok(ht) = h.parse::<jiff::Timestamp>() else {
-                        return false;
+                    let Ok(ht) = h.trim().parse::<jiff::Timestamp>() else {
+                        return TriBool::False;
                     };
-                    vt < ht
+                    *nanos < ht.as_nanosecond()
                 }
-                Some(_) => return false,
+                Some(_) => return TriBool::False,
             };
-            lo_ok && hi_ok
+            TriBool::from_bool(lo_ok && hi_ok)
         }
+        // Undeclared key (String): Time operand compares lexicographically per RFC.
         TypedValue::String(v) => {
             let lo_ok = match lo {
                 None => true,
-                Some(PredValue::String(l)) => v.as_str() >= l.as_str(),
-                Some(_) => return false,
+                Some(PredValue::String(l) | PredValue::Time(l)) => v.as_str() >= l.as_str(),
+                Some(_) => return TriBool::False,
             };
             let hi_ok = match hi {
                 None => true,
-                Some(PredValue::String(h)) => v.as_str() < h.as_str(),
-                Some(_) => return false,
+                Some(PredValue::String(h) | PredValue::Time(h)) => v.as_str() < h.as_str(),
+                Some(_) => return TriBool::False,
             };
-            lo_ok && hi_ok
+            TriBool::from_bool(lo_ok && hi_ok)
         }
         TypedValue::Ref(v) => {
             let lo_ok = match lo {
                 None => true,
                 Some(PredValue::Ref(l) | PredValue::String(l)) => v.as_str() >= l.as_str(),
-                Some(_) => return false,
+                Some(_) => return TriBool::False,
             };
             let hi_ok = match hi {
                 None => true,
                 Some(PredValue::Ref(h) | PredValue::String(h)) => v.as_str() < h.as_str(),
-                Some(_) => return false,
+                Some(_) => return TriBool::False,
             };
-            lo_ok && hi_ok
+            TriBool::from_bool(lo_ok && hi_ok)
         }
     }
 }
 
-fn typed_prefix(tv: &TypedValue, prefix: &str) -> bool {
+fn typed_prefix(tv: &TypedValue, prefix: &str) -> TriBool {
     match tv {
-        TypedValue::ParseFallback(_) => false,
-        TypedValue::String(s) | TypedValue::Time(s) | TypedValue::Ref(s) => s.starts_with(prefix),
-        TypedValue::List(items) => items.iter().any(|item| typed_prefix(item, prefix)),
-        _ => false,
+        TypedValue::ParseFallback(_) => TriBool::Unknown,
+        TypedValue::String(s) | TypedValue::Ref(s) => TriBool::from_bool(s.starts_with(prefix)),
+        TypedValue::Time { raw, .. } => TriBool::from_bool(raw.starts_with(prefix)),
+        TypedValue::List(items) => {
+            let mut saw_unknown = false;
+            for item in items {
+                match typed_prefix(item, prefix) {
+                    TriBool::True => return TriBool::True,
+                    TriBool::Unknown => saw_unknown = true,
+                    TriBool::False => {}
+                }
+            }
+            if saw_unknown {
+                TriBool::Unknown
+            } else {
+                TriBool::False
+            }
+        }
+        _ => TriBool::False,
     }
 }
