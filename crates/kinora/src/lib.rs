@@ -22,4 +22,3 @@ pub mod root;
 pub mod roots;
 pub mod store;
 pub mod validate;
-pub mod value;
